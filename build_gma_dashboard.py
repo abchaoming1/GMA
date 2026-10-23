@@ -2884,7 +2884,7 @@ def html_template(initial_state):
               <td><input class="num-input" type="number" step="1" value="${{round0(row.qty)}}" data-index="${{index}}" data-field="qty"></td>
               <td><input class="num-input" type="number" step="0.01" value="${{round2(row.totalIncome ?? row.grossRev)}}" data-index="${{index}}" data-field="totalIncome"></td>
               <td><input class="num-input" type="number" step="0.01" value="${{round2(row.firstPayment)}}" data-index="${{index}}" data-field="firstPayment"></td>
-              <td><input class="num-input" type="number" step="0.01" value="${{round2(row.secondPayment)}}" data-index="${{index}}" data-field="secondPayment"></td>
+              <td><input class="num-input" type="number" step="0.01" placeholder="待提供" value="${{row.secondPayment == null ? "" : round2(row.secondPayment)}}" data-index="${{index}}" data-field="secondPayment"></td>
               <td><input class="num-input" type="number" step="0.01" placeholder="待提供" value="${{row.actualRev == null && row.netRev == null ? "" : round2(row.actualRev ?? row.netRev)}}" data-index="${{index}}" data-field="actualRev"></td>
               <td><input class="num-input" type="number" step="0.1" min="0" max="100" value="${{row.rebateRate == null ? "" : round2(row.rebateRate * 100)}}" data-index="${{index}}" data-field="rebateRate"></td>
               <td><input class="num-input" type="number" step="0.1" min="0" max="100" value="${{row.assumedReturnsRatio == null ? "" : round2(row.assumedReturnsRatio * 100)}}" data-index="${{index}}" data-field="assumedReturnsRatio"></td>
@@ -2898,7 +2898,7 @@ def html_template(initial_state):
           const field = input.dataset.field;
           if (["type", "sku", "model"].includes(field)) row[field] = input.value;
           else if (["rebateRate", "assumedReturnsRatio"].includes(field)) row[field] = input.value === "" ? null : Number(input.value) / 100;
-          else if (field === "actualRev" && input.value === "") row[field] = null;
+          else if (["actualRev", "secondPayment"].includes(field) && input.value === "") row[field] = null;
           else row[field] = Number(input.value || 0);
           if (field === "actualRev") row.netRev = row.actualRev;
           if (field === "totalIncome") row.grossRev = row.totalIncome;

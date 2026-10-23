@@ -30,5 +30,40 @@
       {"sku": "S803-ST-GY-US", "qty": 372, "totalIncome": 24161.40, "beginInventory": 2000, "endInventory": 1628, "firstPayment": 5919.54},
       {"sku": "S803-ST-RD-US", "qty": 233, "totalIncome": 15133.35, "beginInventory": 500, "endInventory": 267, "firstPayment": 3707.67}
     ]
+  },
+  {
+    "id": "gma-t511-20260909-20260914",
+    "recordedAt": "2026-10-23",
+    "source": "用户提供的第二次文字销售报告",
+    "reportDetails": {"timezone": "America/New_York", "dataAsOf": "2026-09-17", "validOrders": 2800, "testOrders": 0, "abandonedOrders": 0},
+    "totals": {"qty": 2800, "totalIncome": 167860.00, "beginInventory": 4000, "endInventory": 1200, "firstPayment": 41125.70},
+    "common": {
+      "year": 2026,
+      "month": 9,
+      "type": "GMA",
+      "status": "已结束",
+      "isActual": true,
+      "startDate": "2026-09-09",
+      "endDate": "2026-09-14",
+      "reportTimezone": "America/New_York",
+      "dataAsOf": "2026-09-17",
+      "testOrders": 0,
+      "model": "T511 / OpenFit Air",
+      "promoPrice": 59.95,
+      "effectivePromoPrice": 59.95,
+      "rebateRate": 0.25,
+      "assumedReturnsRatio": 0.02,
+      "secondPayment": null,
+      "actualRev": null,
+      "netRev": null,
+      "settlementMode": "未提供付款方式",
+      "paymentStatus": "未提供实际付款状态",
+      "settlementNote": "纽约时间；数据截至2026-09-17；活动合计测试单0、废弃单0。首付款按SKU销售额分摊；2%为退货假设，非实际退货率；Second Payment及Actual Rev待提供。"
+    },
+    "rows": [
+      {"sku": "T511-ST-WT-CA-326", "qty": 1200, "totalIncome": 71940.00, "beginInventory": 1200, "endInventory": 0, "firstPayment": 17625.30},
+      {"sku": "T511-ST-WT-US", "qty": 15, "totalIncome": 899.25, "beginInventory": 800, "endInventory": 785, "firstPayment": 220.32},
+      {"sku": "T511-ST-BK-US", "qty": 1585, "totalIncome": 95020.75, "beginInventory": 2000, "endInventory": 415, "firstPayment": 23280.08}
+    ]
   }
 ]
