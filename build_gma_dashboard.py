@@ -4,6 +4,7 @@ import os
 import re
 from copy import deepcopy
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -394,7 +395,43 @@ def build_state(workbook_path):
     }
 
 
+def load_sales_updates():
+    path = Path(__file__).with_name("sales_updates.json")
+    updates = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    for update in updates:
+        for field, total in update["totals"].items():
+            actual = sum(Decimal(str(row[field])) for row in update["rows"])
+            if actual != Decimal(str(total)):
+                raise ValueError(f'{update["id"]}: {field} does not reconcile')
+        for row in update["rows"]:
+            if row["beginInventory"] - row["qty"] != row["endInventory"]:
+                raise ValueError(f'{row["sku"]}: inventory does not reconcile')
+        update["rows"] = [dict(
+            update["common"], **row,
+            id=f'{update["id"]}-{row["sku"]}',
+            reportId=update["id"], grossRev=row["totalIncome"],
+        ) for row in update["rows"]]
+    return updates
+
+
 def html_template(initial_state):
+    initial_state = deepcopy(initial_state)
+    updates = load_sales_updates()
+    applied = initial_state.setdefault("appliedSalesUpdates", [])
+    for update in updates:
+        if update["id"] in applied:
+            continue
+        for incoming in update["rows"]:
+            if not any(row.get("id") == incoming["id"] or all(
+                row.get(field) == incoming[field]
+                for field in ("year", "type", "sku", "startDate", "endDate")
+            ) for row in initial_state["rows2026"]):
+                initial_state["rows2026"].append(deepcopy(incoming))
+        applied.append(update["id"])
+        initial_state["source"]["manualUpdatedAt"] = update["recordedAt"]
+        initial_state["source"]["currentMonth"] = max(
+            initial_state["source"].get("currentMonth", 1), update["common"]["month"])
+    updates_json = json.dumps(updates, ensure_ascii=False)
     state_json = json.dumps(initial_state, ensure_ascii=False)
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -1542,6 +1579,7 @@ def html_template(initial_state):
 
   <script>
     const INITIAL_STATE = {state_json};
+    const SALES_UPDATES = {updates_json};
     const STORAGE_KEY = "gma-2026-dashboard-v16";
     const STORAGE_FALLBACK_KEYS = ["gma-2026-dashboard-v15", "gma-2026-dashboard-v14", "gma-2026-dashboard-v13", "gma-2026-dashboard-v12"];
     let state = loadState();
@@ -1561,6 +1599,19 @@ def html_template(initial_state):
       nextState.rows2026 = nextState.rows2026 || [];
       nextState.inventory2026 = nextState.inventory2026 || [];
       nextState.source = nextState.source || clone(INITIAL_STATE.source || {{}});
+      nextState.appliedSalesUpdates = nextState.appliedSalesUpdates || [];
+      // Merge each published report once, keeping saved targets, edits and deletions.
+      SALES_UPDATES.forEach(update => {{
+        if (nextState.appliedSalesUpdates.includes(update.id)) return;
+        update.rows.forEach(incoming => {{
+          const exists = nextState.rows2026.some(row => row.id === incoming.id ||
+            ["year", "type", "sku", "startDate", "endDate"].every(field => row[field] === incoming[field]));
+          if (!exists) nextState.rows2026.push(clone(incoming));
+        }});
+        nextState.appliedSalesUpdates.push(update.id);
+        nextState.source.manualUpdatedAt = update.recordedAt;
+        nextState.source.currentMonth = Math.max(Number(nextState.source.currentMonth || 1), update.common.month);
+      }});
       nextState.rows2026.forEach((row, index) => {{
         if (!row.id) row.id = `row-${{index + 1}}`;
       }});
@@ -2080,6 +2131,8 @@ def html_template(initial_state):
             rowIds: [],
             qty: 0,
             income: 0,
+            firstPayment: 0,
+            settlementNote: "",
             skus: new Set(),
             models: new Set(),
             skuMap: new Map(),
@@ -2090,6 +2143,8 @@ def html_template(initial_state):
         event.rowIds.push(String(row.id));
         event.qty += Number(row.qty || 0);
         event.income += income;
+        event.firstPayment += Number(row.firstPayment || 0);
+        if (row.settlementNote) event.settlementNote = row.settlementNote;
         if (row.sku) event.skus.add(row.sku);
         if (row.model) event.models.add(row.model);
         if (row.sku) {{
@@ -2219,7 +2274,7 @@ def html_template(initial_state):
     }}
 
     function renderSource() {{
-      document.getElementById("sourceInfo").textContent = `源文件：${{state.source.file}} ｜ 生成：${{state.source.generatedAt}}`;
+      document.getElementById("sourceInfo").textContent = `源文件：${{state.source.file}} ｜ 生成：${{state.source.generatedAt}}${{state.source.manualUpdatedAt ? ` ｜ 文字报告补录：${{state.source.manualUpdatedAt}}` : ""}}`;
     }}
 
     function renderKpis() {{
@@ -2386,6 +2441,7 @@ def html_template(initial_state):
               <div class="event-meta">${{escapeAttr(dateText)}} ｜ ${{escapeAttr(activity.type)}}</div>
               <div class="event-sub">${{num(activity.skuCount)}} SKU${{modelText ? ` ｜ ${{escapeAttr(modelText)}}` : ""}}</div>
               <div class="event-skus">${{skuChips}}</div>
+              ${{activity.settlementNote ? `<div class="event-sub">销量 ${{num(activity.qty)}} 件<br>净销售额 ${{priceMoney(activity.income)}}<br>首付款 ${{priceMoney(activity.firstPayment)}}</div><div class="event-sub">${{escapeAttr(activity.settlementNote)}}</div>` : ""}}
             </div>`;
         }}).join("");
         return `
@@ -2811,24 +2867,28 @@ def html_template(initial_state):
       const table = document.getElementById("dataTable");
       table.innerHTML = `
         <thead><tr>
-          <th>状态</th><th>月</th><th class="left">类型</th><th class="left">SKU</th><th class="left">Model</th><th>Promo</th><th>期初库存</th><th>期末库存</th><th>QTY</th><th>Total Income</th><th>First Payment</th><th>Second Payment</th><th>Actual Rev</th>
+          <th>状态</th><th>月</th><th class="left">类型</th><th class="left">报告期</th><th class="left">SKU</th><th class="left">Model</th><th>Promo</th><th>期初库存</th><th>期末库存</th><th>QTY</th><th>Total Income</th><th>First Payment</th><th>Second Payment</th><th>Actual Rev</th><th>返点率 %</th><th>退货假设 %</th><th class="left">结算说明</th>
         </tr></thead>
         <tbody>
           ${{state.rows2026.map((row, index) => `
             <tr>
-              <td class="left"><span class="pill ${{Number(row.netRev || 0) ? "" : "plan"}}"><span class="status-dot ${{Number(row.netRev || 0) ? "" : "plan"}}"></span>${{Number(row.netRev || 0) ? "实际" : "计划"}}</span></td>
+              <td class="left"><span class="pill ${{row.isActual || Number(row.qty || row.totalIncome || row.netRev || 0) ? "" : "plan"}}">${{row.isActual || Number(row.qty || row.totalIncome || row.netRev || 0) ? "实际" : "计划"}}</span></td>
               <td><input class="num-input" type="number" step="1" value="${{row.month || ""}}" data-index="${{index}}" data-field="month"></td>
               <td class="left"><input class="text-input" value="${{escapeAttr(row.type || "")}}" data-index="${{index}}" data-field="type"></td>
+              <td class="left">${{escapeAttr(row.startDate || "")}}<br>${{escapeAttr(row.endDate || "")}}</td>
               <td class="left"><input class="text-input" value="${{escapeAttr(row.sku || "")}}" data-index="${{index}}" data-field="sku"></td>
               <td class="left"><input class="text-input" value="${{escapeAttr(row.model || "")}}" data-index="${{index}}" data-field="model"></td>
               <td><input class="num-input" type="number" step="0.01" value="${{round2(row.promoPrice)}}" data-index="${{index}}" data-field="promoPrice"></td>
               <td><input class="num-input" type="number" step="1" value="${{round0(row.beginInventory)}}" data-index="${{index}}" data-field="beginInventory"></td>
               <td><input class="num-input" type="number" step="1" value="${{round0(row.endInventory)}}" data-index="${{index}}" data-field="endInventory"></td>
               <td><input class="num-input" type="number" step="1" value="${{round0(row.qty)}}" data-index="${{index}}" data-field="qty"></td>
-              <td><input class="num-input" type="number" step="100" value="${{round0(row.totalIncome || row.grossRev)}}" data-index="${{index}}" data-field="totalIncome"></td>
-              <td><input class="num-input" type="number" step="100" value="${{round0(row.firstPayment)}}" data-index="${{index}}" data-field="firstPayment"></td>
-              <td><input class="num-input" type="number" step="100" value="${{round0(row.secondPayment)}}" data-index="${{index}}" data-field="secondPayment"></td>
-              <td><input class="num-input" type="number" step="100" value="${{round0(row.actualRev || row.netRev)}}" data-index="${{index}}" data-field="actualRev"></td>
+              <td><input class="num-input" type="number" step="0.01" value="${{round2(row.totalIncome ?? row.grossRev)}}" data-index="${{index}}" data-field="totalIncome"></td>
+              <td><input class="num-input" type="number" step="0.01" value="${{round2(row.firstPayment)}}" data-index="${{index}}" data-field="firstPayment"></td>
+              <td><input class="num-input" type="number" step="0.01" value="${{round2(row.secondPayment)}}" data-index="${{index}}" data-field="secondPayment"></td>
+              <td><input class="num-input" type="number" step="0.01" placeholder="待提供" value="${{row.actualRev == null && row.netRev == null ? "" : round2(row.actualRev ?? row.netRev)}}" data-index="${{index}}" data-field="actualRev"></td>
+              <td><input class="num-input" type="number" step="0.1" min="0" max="100" value="${{row.rebateRate == null ? "" : round2(row.rebateRate * 100)}}" data-index="${{index}}" data-field="rebateRate"></td>
+              <td><input class="num-input" type="number" step="0.1" min="0" max="100" value="${{row.assumedReturnsRatio == null ? "" : round2(row.assumedReturnsRatio * 100)}}" data-index="${{index}}" data-field="assumedReturnsRatio"></td>
+              <td class="left" style="min-width:220px;max-width:280px;white-space:normal">${{escapeAttr(row.settlementNote || "")}}</td>
             </tr>
           `).join("")}}
         </tbody>`;
@@ -2837,6 +2897,8 @@ def html_template(initial_state):
           const row = state.rows2026[Number(input.dataset.index)];
           const field = input.dataset.field;
           if (["type", "sku", "model"].includes(field)) row[field] = input.value;
+          else if (["rebateRate", "assumedReturnsRatio"].includes(field)) row[field] = input.value === "" ? null : Number(input.value) / 100;
+          else if (field === "actualRev" && input.value === "") row[field] = null;
           else row[field] = Number(input.value || 0);
           if (field === "actualRev") row.netRev = row.actualRev;
           if (field === "totalIncome") row.grossRev = row.totalIncome;
@@ -2953,8 +3015,8 @@ def html_template(initial_state):
           ...state.rows2025.map(row => [row.year, row.month, row.type, row.date, row.sku, row.model, row.priceText, row.promoPrice, row.inventory, row.qty, row.totalQty, row.grossRev, row.groupTotalIncome, row.originalFirstPayment, row.originalSecondPayment, row.originalActualRev, row.originalReturnsRatio, row.originalReturnsAmount]),
         ]),
         excelSheet("2026 Data", [
-          ["Year", "Month", "Type", "SKU", "Model", "Promo", "Begin Inventory", "End Inventory", "QTY", "Total Income", "First Payment", "Second Payment", "Actual Rev"],
-          ...state.rows2026.map(row => [row.year, row.month, row.type, row.sku, row.model, row.promoPrice, row.beginInventory, row.endInventory, row.qty, row.totalIncome || row.grossRev, row.firstPayment, row.secondPayment, row.actualRev || row.netRev]),
+          ["Year", "Month", "Type", "SKU", "Model", "Promo", "Begin Inventory", "End Inventory", "QTY", "Total Income", "First Payment", "Second Payment", "Actual Rev", "Start Date", "End Date", "Rebate Rate", "Assumed Return Rate", "Settlement", "Notes", "Payment Status"],
+          ...state.rows2026.map(row => [row.year, row.month, row.type, row.sku, row.model, row.promoPrice, row.beginInventory, row.endInventory, row.qty, row.totalIncome ?? row.grossRev, row.firstPayment, row.secondPayment, row.actualRev ?? row.netRev, row.startDate, row.endDate, row.rebateRate, row.assumedReturnsRatio, row.settlementMode, row.settlementNote, row.paymentStatus]),
         ]),
         excelSheet("Activity Timeline", [
           ["Month", "Activity Count", "Activity Types", "Activity Details"],

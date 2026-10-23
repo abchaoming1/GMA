@@ -1,0 +1,34 @@
+[
+  {
+    "id": "gma-s803-20261008-20261016",
+    "recordedAt": "2026-10-23",
+    "source": "用户提供的文字销售报告",
+    "totals": {"qty": 1503, "totalIncome": 97619.85, "beginInventory": 5000, "endInventory": 3497, "firstPayment": 23916.86},
+    "common": {
+      "year": 2026,
+      "month": 10,
+      "type": "GMA",
+      "status": "已结束",
+      "isActual": true,
+      "startDate": "2026-10-08",
+      "endDate": "2026-10-16",
+      "model": "S803 / OpenRun",
+      "promoPrice": 64.95,
+      "effectivePromoPrice": 64.95,
+      "rebateRate": 0.25,
+      "assumedReturnsRatio": 0.02,
+      "secondPayment": 0,
+      "actualRev": null,
+      "netRev": null,
+      "settlementMode": "一次性付款",
+      "paymentStatus": "未提供实际付款状态",
+      "settlementNote": "一次性付款；首付款按SKU销售额分摊；2%为约定退货假设，非实际退货率；Actual Rev待提供。"
+    },
+    "rows": [
+      {"sku": "S803-ST-BK-US", "qty": 497, "totalIncome": 32280.15, "beginInventory": 1500, "endInventory": 1003, "firstPayment": 7908.64},
+      {"sku": "S803-ST-BL-US", "qty": 401, "totalIncome": 26044.95, "beginInventory": 1000, "endInventory": 599, "firstPayment": 6381.01},
+      {"sku": "S803-ST-GY-US", "qty": 372, "totalIncome": 24161.40, "beginInventory": 2000, "endInventory": 1628, "firstPayment": 5919.54},
+      {"sku": "S803-ST-RD-US", "qty": 233, "totalIncome": 15133.35, "beginInventory": 500, "endInventory": 267, "firstPayment": 3707.67}
+    ]
+  }
+]
