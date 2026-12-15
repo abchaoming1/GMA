@@ -48,10 +48,22 @@ if(snapshot.asOf==="2026-12-15"){
   assert.equal(data.events.find(e=>e.group==="G21").lines.length,3);
   const stock=read("inventoryReport(data.events,SNAPSHOT.asOf)");
   assert.deepEqual([stock.qty,stock.flagged,stock.active.length,stock.ready.length],[4342,4,2,7]);
+  assert.deepEqual([stock.skuQty,stock.positiveSkus,stock.skuBalances.length],[18757,18,19]);
+  assert.equal(stock.skuBalances.filter(t=>t.review).reduce((a,t)=>a+t.end,0),1879);
   assert.equal(stock.latest.find(t=>t.r.sku==="T511-ST-BK-US").end,0);
   assert.equal(stock.latest.find(t=>t.r.sku==="E310-ST-RD-US").status,"running");
   assert.equal(stock.history.find(t=>t.group==="G14"&&t.r.sku==="T511-ST-WT-US").delta,844);
   assert.equal(stock.latest.filter(t=>t.status==="stale").reduce((a,t)=>a+t.end,0),11439);
   assert.equal(read('data.previous.every(e=>e.startDate.startsWith("2025-"))'),true);
 }
+const split=read(`(()=>{
+  const event=(date,ends)=>({stage:"actual",endDate:date,lines:ends.map((end,i)=>({
+    sku:"A",warehouse:String(i),beginInventory:10,endInventory:end,qty:10-end
+  }))});
+  const old=event("2026-01-01",[9]),recent=event("2026-02-01",[3,5]);
+  const stock=extra=>inventoryReport([old,recent,...extra],"2026-03-01");
+  return [stock([]).skuQty,stock([]).positiveSkus,stock([event("2026-02-01",[3])]).skuBalances[0].end,
+    stock([event("2026-02-02",[null])]).skuBalances[0].end];
+})()`);
+assert.deepEqual(split,[8,1,null,null]);
 console.log("PASS: Google Sheets, grouping, allocation, targets, migration, stock reconciliation and exclusions.");

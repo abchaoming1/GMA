@@ -300,16 +300,19 @@ const stockLabels={planned:"已排期",ready:"优先复核",review:"差异待核
 const stockEvents=()=>stockYear===2026?data.events:data.previous;
 const asOf=()=>state.source.asOf||SNAPSHOT.asOf;
 const stockReport=()=>inventoryReport(stockEvents(),asOf());
+const skuStockStatus=t=>!present(t.end)?"待核对，未计入":t.review?"差异待核":t.end===0?"已清完":stockLabels[t.lines.find(l=>l.end>0).status];
+const warehouseBalances=t=>t.lines.map(l=>(l.r.warehouse||"未注明")+" · "+num(l.end)).join(" / ");
 function stockPage(){
   const report=stockReport(), count=k=>report.latest.filter(t=>t.status===k).length;
   return metrics([
+    ["SKU 剩余库存量",num(report.skuQty)+" 件",report.positiveSkus+" 个 SKU 有余量"+(report.flagged?" · 含待核":""),"clipboard-list","green","stockTab:sku"],
     ["近期余量",num(report.qty)+" 件",report.ready.length+" 条记录 · 90 天内","package","green","stockFilter:ready"],
     ["历史余量",num(sum(report.latest.filter(t=>t.status==="stale"),"end"))+" 件",count("stale")+" 条记录 · 超过 90 天","calendar-days","blue","stockFilter:stale"],
     ["差异待核",report.flagged+" 条","不计入近期余量","circle-alert","gold","stockFilter:review"],
     ["进行中",report.active.length+" 场",count("running")+" 条上场余量暂缓","calendar-check","purple","stockTab:active"]
   ])+`<section class="panel"><div class="filters">
     ${segmented("stockYear",[[2026,"2026"],[2025,"2025"]],stockYear)}
-    ${segmented("stockTab",[["latest","待清清单"],["shows","逐场余量"],["active","进行中"]],stockTab)}
+    ${segmented("stockTab",[["latest","待清清单"],["sku","SKU 余量"],["shows","逐场余量"],["active","进行中"]],stockTab)}
     ${stockTab==="latest"?`<select id="stockFilter" aria-label="库存状态">${options([["all","全部状态"],...Object.entries(stockLabels)],stockFilter)}</select>`:""}
     <label class="search">${icon("search",16)}<input id="stockSearch" type="search" placeholder="搜索 SKU、节目或组号" value="${esc(stockSearch)}" aria-label="搜索库存"></label>
   </div><div id="stockResult">${stockResult(report)}</div></section>`;
@@ -317,6 +320,19 @@ function stockPage(){
 function stockResult(report){
   const match=(e,r)=>[r.sku,r.model,r.warehouse,e.type,e.group].join(" ").toLowerCase().includes(stockSearch.trim().toLowerCase());
   const show=e=>link("event:"+eventKey(e),esc(e.group||e.type)+" · "+dates(e));
+  if(stockTab==="sku"){
+    const list=report.skuBalances.filter(t=>t.lines.some(l=>match(l.e,l.r)));
+    if(!list.length)return empty("没有匹配的 SKU");
+    const review=sum(list.filter(t=>t.review),"end"),missing=list.filter(t=>!present(t.end)).length;
+    const hint=`<div class="strip"><b>${list.filter(t=>t.end>0).length} 个 SKU 有余量 · ${num(sum(list,"end"))} 件</b>
+      ${review?`<span class="flag">其中 ${num(review)} 件待核对</span>`:""}
+      ${missing?`<span class="flag">另有 ${missing} 个 SKU 未计入</span>`:""}
+      <span>按年内最近已结束场次合计各仓期末数，非实时可售库存。</span></div>`;
+    return hint+table(["SKU","剩余库存量","最近场次","仓库 / 件数","状态"],list.map(t=>[
+      `<b>${esc(t.sku)}</b>`,`<b class="balance">${num(t.end)}</b>`,t.shows.map(show).join("<br>"),
+      esc(warehouseBalances(t)),`<span class="stockTag ${t.review?"review":t.lines.find(l=>l.end>0)?.status||"clear"}">${skuStockStatus(t)}</span>`
+    ]));
+  }
   if(stockTab==="latest"){
     const list=report.latest.filter(t=>(stockFilter==="all"||stockFilter===t.status)&&match(t.e,t.r));
     const hint=`<div class="strip">${list.length} 条 · 年内各 SKU 取最近结束的一场，按仓分列。期末数不等于实时可售库存，再促前请核实。</div>`;
@@ -588,6 +604,10 @@ async function excel(){
   sheet("产品矩阵",["系列","销量","销量目标","营收","营收目标","2025 Total Income"],Array.from(by(data.skus,r=>r.family),([f,rs])=>[f,sum(rs,"qty"),sum(rs,"q"),moneySum(rs,"income"),moneySum(rs,"goal"),moneySum(rs,"baseline")]));
   sheet("活动类型",["节目","实绩场次","销量","营收"],data.types.map(t=>[t.type,t.count,t.qty,t.income]));
   const stock=inventoryReport(data.events,asOf());
+  sheet("SKU 剩余库存量",["年份","SKU","剩余库存量","最近组号","最近结束日期","仓库 / 件数","状态"],
+    [inventoryReport(data.previous,asOf()),stock].flatMap(report=>report.skuBalances.map(t=>[
+      t.shows[0].year,t.sku,t.end,t.shows.map(e=>e.group||e.type).join(" / "),t.lines[0].date,warehouseBalances(t),skuStockStatus(t)
+    ])));
   sheet("待清清单",["SKU","仓库","组号","最近场次","促销价","期初库存","销量","期末库存","售罄率","库存差额","状态"],
     stock.latest.map(t=>[t.r.sku,t.r.warehouse,t.group,t.date,t.r.promoPrice,t.begin,t.r.qty,t.end,t.rate,t.delta,stockLabels[t.status]]));
   sheet("逐场余量",["年份","组号","类型","开始","结束","SKU","仓库","促销价","期初库存","销量","期末库存","售罄率","库存差额"],

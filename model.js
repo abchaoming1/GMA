@@ -188,7 +188,7 @@ function inventoryReport(events,asOf){
     return {e,r,begin,end,delta,rate:ratio(r.qty,begin),group:e.group,date:e.endDate||e.startDate};
   }));
   // Pick one latest completed group per exact SKU, retaining its warehouse rows.
-  const latest=[],active=events.filter(e=>e.stage==="running");
+  const latest=[],skuBalances=[],active=events.filter(e=>e.stage==="running");
   for(const [sku,entries] of by(history,t=>t.r.sku)){
     const date=entries.map(t=>t.date).sort().at(-1);
     const last=entries.filter(t=>t.date===date);
@@ -200,9 +200,15 @@ function inventoryReport(events,asOf){
       t.status=tied||t.delta!==0?"review":ongoing?"running":t.end===0?"clear":planned?"planned":t.days>90?"stale":"ready";
       latest.push(t);
     }
+    // A same-day tie between different groups cannot safely be summed as warehouse splits.
+    const end=tied?null:completeSum(last,"end");
+    const review=last.some(t=>t.status==="review");
+    skuBalances.push({sku,lines:last,end,review,shows:[...new Set(last.map(t=>t.e))]});
   }
+  skuBalances.sort((a,b)=>(b.end??-1)-(a.end??-1)||a.sku.localeCompare(b.sku));
   const order={ready:0,review:1,running:2,planned:3,stale:4,clear:5};
   latest.sort((a,b)=>order[a.status]-order[b.status] || b.end-a.end || a.r.sku.localeCompare(b.r.sku));
   const ready=latest.filter(t=>t.status==="ready");
-  return {history,latest,active,ready,qty:sum(ready,"end"),flagged:latest.filter(t=>t.status==="review").length};
+  return {history,latest,active,ready,qty:sum(ready,"end"),flagged:latest.filter(t=>t.status==="review").length,
+    skuBalances,skuQty:sum(skuBalances,"end"),positiveSkus:skuBalances.filter(t=>t.end>0).length};
 }
