@@ -1,0 +1,189 @@
+"use strict";
+const STORE = "gma-2026-dashboard-v17";
+const PREVIOUS = [16,15,14,13,12].map(v => "gma-2026-dashboard-v" + v);
+const months = Array.from({length:12}, (_,i) => i+1);
+const copy = obj => JSON.parse(JSON.stringify(obj));
+const present = n => n != null && n !== "";
+const sum = (rows, key) => rows.reduce((s,r) => s + Number(r[key] ?? 0),0);
+const cents = v => Math.round((Number(v) + 1e-9) * 100);
+const dollars = v => cents(v)/100;
+const moneySum = (rows,k) => dollars(sum(rows,k));
+const completeSum = (rows,k) => rows.length && rows.every(r=>present(r[k])) ? moneySum(rows,k) : null;
+const ratio = (n,d) => d > 0 && present(n) ? n/d : null;
+const by = (rows,key) => {
+  const groups = new Map();
+  for (const row of rows) {
+    const k=key(row);
+    if (!groups.has(k)) groups.set(k,[]);
+    groups.get(k).push(row);
+  }
+  return groups;
+};
+const paymentFields = ['firstPayment','secondPayment','actualRev'];
+const actual = r => r.year===2025 || (r.stage ? r.stage==='actual' :
+  !!(r.isActual || +r.qty || +r.totalIncome || +r.netRev || +r.actualRev || /已结束|actual/i.test(r.status)));
+const stageOf = r => actual(r) ? "actual" : r.stage || (/已定|confirmed/i.test(r.status) ? "confirmed" : "tentative");
+const statusNames = {actual:"已录实绩",confirmed:"已定",tentative:"暂定"};
+const familyOf = sku => String(sku).split("-")[0];
+const stockTotal = row => Number(row.originalInventory||0)+Number(row.transferInventory||0);
+const stockMismatch = row => !present(row.totalInventory)||stockTotal(row)!==+row.totalInventory;
+const startOf = r => r.startDate || r.date || "";
+const dateOrder = (a,b) => b.month-a.month || startOf(b).localeCompare(startOf(a));
+const identity = r => JSON.stringify([r.year, +r.month, r.type.trim().toUpperCase(), startOf(r),r.endDate || ""]);
+const numericFields = ["qty","totalIncome","promoPrice","beginInventory","endInventory","inventory","firstPayment","secondPayment","actualRev","rebateRate","assumedReturnsRatio","groupTotalIncome","grossRev","netRev","forecastQty","forecastTotalIncome"];
+function normalizeState(raw) {
+  if (!raw || !Array.isArray(raw.rows2025) || !Array.isArray(raw.rows2026) ||
+      !Array.isArray(raw.inventory2026 ?? []) || !Array.isArray(raw.appliedSalesUpdates ?? []))
+    throw Error("备份中缺少年度数据或格式无效");
+  const s=copy(raw);
+  s.source ||= copy(INITIAL_STATE.source);
+  s.appliedSalesUpdates ||= [];
+  s.monthly ||= {};
+  s.skuTargets ||= {};
+  s.skuIncomeTargets ||= {};
+  s.inventory2026 ||= [];
+  s.targetGrowth=Number(s.targetGrowth ?? 0.5);
+  if (!Number.isFinite(s.targetGrowth) || s.targetGrowth < -1) throw Error("年度增幅无效");
+  for (const obj of [s.monthly,s.skuTargets,s.skuIncomeTargets,s.source]) {
+    if (typeof obj !== "object" || Array.isArray(obj)) throw Error("备份格式无效");
+  }
+  for (const v of [...Object.values(s.skuTargets),...Object.values(s.skuIncomeTargets),...Object.values(s.monthly).flatMap(m=>[m.expectation,m.qtyTarget])]) {
+    if (present(v) && (!Number.isFinite(+v) || +v<0)) throw Error("目标数值无效");
+  }
+  for (const r of s.inventory2026) {
+    if (!r || typeof r.sku!=="string" || ["originalInventory","transferInventory","totalInventory"].some(k=>!Number.isFinite(+(r[k]??0)))) throw Error("库存数据无效");
+  }
+  for (const year of [2025,2026]) {
+    s['rows'+year].forEach((r,i)=>{
+      if (!r || typeof r.sku !== 'string' || !r.sku.trim() || !months.includes(+r.month) ||
+          numericFields.some(k=>present(r[k])&&!Number.isFinite(+r[k]))) throw Error(year+" 年第 "+(i+1)+" 行数据有误");
+      r.year=year;
+      r.month=+r.month;
+      r.id ||= year+"-row-"+i;
+      r.type=String(r.type||"未分类");
+      r.sku=r.sku.trim();
+      r.totalIncome ??= r.grossRev ?? null;
+      if (r.actualRev===undefined) r.actualRev=r.netRev ?? null;
+      if (![startOf(r),r.endDate].every(v=>!v||typeof v==="string")) throw Error("活动日期无效");
+      if (r.stage && !Object.hasOwn(statusNames,r.stage)) throw Error("活动状态无效");
+      if (year===2026 && !actual(r) && !r.stage) {
+        // Earlier versions populated unsold plans with zeroes, including settlement fields.
+        for (const k of ["qty","totalIncome","grossRev","endInventory","netRev",...paymentFields])
+          if (r[k]===0) r[k]=null;
+      }
+    });
+  }
+  for (const update of SALES_UPDATES) {
+    if (s.appliedSalesUpdates.includes(update.id)) continue;
+    for (const r of update.rows) {
+      if (!s.rows2026.some(old=>old.id===r.id || (identity(old)===identity(r) && old.sku===r.sku))) s.rows2026.push(copy(r));
+    }
+    s.appliedSalesUpdates.push(update.id);
+    s.source.manualUpdatedAt=update.recordedAt;
+    s.source.currentMonth=Math.max(s.source.currentMonth||1,update.common.month);
+  }
+  return s;
+}
+
+// Allocate group-level figures once. Cumulative rounding keeps the last cent in the total.
+function allocate(total, weights, scale=100) {
+  let allocated=0, running=0;
+  const weight=weights.reduce((a,b)=>a+b,0);
+  return weights.map((n,i)=>{
+    running+=n;
+    const next=Math.round(total*scale*(weight ? running/weight : (i+1)/weights.length)+1e-8);
+    const share=(next-allocated)/scale;
+    allocated=next;
+    return share;
+  });
+}
+function eventsFor(s,year) {
+  const data=s['rows'+year];
+  const groups=by(data,r=>year===2025 && r.groupId ? r.groupId : identity(r));
+  return Array.from(groups.values(),rows=>{
+    const first=rows.find(r=>r.isGroupStart) || rows[0];
+    const booked=rows.filter(actual);
+    const stage=booked.length ? "actual" : rows.some(r=>stageOf(r)==="confirmed")?"confirmed":"tentative";
+    const income=year===2025 && present(first.groupTotalIncome) ? dollars(first.groupTotalIncome) : moneySum(booked,"totalIncome");
+    const event={year,month:first.month,type:first.type,startDate:startOf(first),endDate:first.endDate||"",stage,
+      id: data.indexOf(rows[0]),rows,qty:sum(booked,"qty"),income,models:[...new Set(rows.map(r=>familyOf(r.sku)))],
+      expectedQty:sum(rows,"forecastQty"),expected:moneySum(rows,"forecastTotalIncome")};
+    for(const k of paymentFields) {
+      const original="original"+k[0].toUpperCase()+k.slice(1);
+      event[k]=year===2025 && present(first[original]) ? dollars(first[original]) : completeSum(booked,k);
+    }
+    // Original 2025 workbook stores one amount per show, plus SKU gross amounts.
+    event.lines=rows.map(r=>({...r,income:actual(r)?dollars(r.totalIncome):null}));
+    if (year===2025) {
+      const weights=rows.map(r=>+r.totalIncome||0);
+      for(const k of ["income",...paymentFields]) {
+        if (!present(event[k])) continue;
+        const parts=allocate(event[k],weights);
+        event.lines.forEach((r,i)=>r[k]=parts[i]);
+      }
+    }
+    return event;
+  }).sort(dateOrder);
+}
+function equalParts(total,scale) {
+  const n=Math.round(total*scale);
+  return months.map(m=>(Math.floor(n/12)+(m<=n%12?1:0))/scale);
+}
+function totals(events) {
+  const done=events.filter(e=>e.stage==="actual");
+  return {count:done.length,qty:sum(done,"qty"),income:moneySum(done,"income"),
+    ...Object.fromEntries(paymentFields.map(k=>[k,completeSum(done,k)]))};
+}
+function summarize(s) {
+  const previous=eventsFor(s,2025), events=eventsFor(s,2026);
+  const done=events.filter(e=>e.stage==="actual"), plans=events.filter(e=>e.stage!=="actual");
+  const base=totals(previous), now=totals(done);
+  const target=dollars(base.income*(1+s.targetGrowth)), qtyTarget=Math.ceil(base.qty*(1+s.targetGrowth)-1e-8);
+  const equal=equalParts(target,100), equalQty=equalParts(qtyTarget,1);
+  const monthly=months.map(month=>{
+    const custom=s.monthly[month]||{};
+    const shows=events.filter(e=>e.month===month);
+    const old=totals(previous.filter(e=>e.month===month));
+    const t=totals(shows);
+    const goal=custom.manual && present(custom.expectation) ? dollars(custom.expectation) : equal[month-1];
+    const q=present(custom.qtyTarget) ? +custom.qtyTarget : equalQty[month-1];
+    return {month, ...t, old, goal, q, plans:shows.length-t.count,
+      completion:t.count?ratio(t.income,goal):null, qtyCompletion:t.count?ratio(t.qty,q):null};
+  });
+  const allLines=[...previous,...events].flatMap(e=>e.lines);
+  const skus=Array.from(by(allLines,r=>r.sku),([sku,lines])=>{
+    const old=lines.filter(r=>r.year===2025);
+    const sold=lines.filter(r=>r.year===2026 && actual(r)).sort(dateOrder);
+    const income=moneySum(sold,"income"), qty=sum(sold,"qty");
+    const baseline=moneySum(old,"income"), qty25=sum(old,"qty");
+    const latest=sold[0]||old[0]||lines[0];
+    return {sku,model:latest.model||'',family:familyOf(sku),latest,lines,qty,qty25,income,baseline,
+      price:latest.promoPrice,avg:ratio(income,qty)};
+  }).sort((a,b)=>a.sku.localeCompare(b.sku));
+  // Rounding order must not depend on changes to the current sales ranking.
+  const qtyParts=allocate(qtyTarget,skus.map(r=>r.qty25),1), incomeParts=allocate(target,skus.map(r=>r.baseline));
+  skus.forEach((r,i)=>{
+    r.q=Object.hasOwn(s.skuTargets,r.sku) && present(s.skuTargets[r.sku]) ? +s.skuTargets[r.sku] : qtyParts[i];
+    r.goal=Object.hasOwn(s.skuIncomeTargets,r.sku) && present(s.skuIncomeTargets[r.sku]) ? +s.skuIncomeTargets[r.sku] : incomeParts[i];
+    r.behind=r.q>r.qty || r.goal>r.income;
+  });
+  skus.sort((a,b)=>b.qty-a.qty || b.income-a.income || a.sku.localeCompare(b.sku));
+  const types=Array.from(by(done,e=>e.type),([type,list])=>({type,...totals(list)})).sort((a,b)=>b.income-a.income);
+  return {base,now,done,plans,target,qtyTarget,previous,events,monthly,skus,types,
+    gap:dollars(target-now.income), allocationGap:dollars(target-moneySum(monthly,"goal")), qtyGap:qtyTarget-sum(monthly,"q")};
+}
+function warnings(e) {
+  const out=[];
+  if (e.stage==="actual") {
+    if(e.firstPayment==null) out.push("第一笔返点待确认");
+    if(e.actualRev==null) out.push("实际利润待补");
+    if(e.secondPayment==null) out.push("第二笔返点待确认");
+    for(const r of e.rows) {
+      if(present(r.beginInventory)&&present(r.endInventory)&& +r.beginInventory-Number(r.qty)!==+r.endInventory)
+        out.push(r.sku+" 库存差 "+(+r.beginInventory-r.qty-r.endInventory)+" 件");
+      if(+r.promoPrice && cents(+r.qty*r.promoPrice)!==cents(r.totalIncome)) out.push(r.sku+" 单价与营收待核");
+    }
+    if(e.year===2025 && cents(e.income)!==cents(sum(e.rows,"totalIncome"))) out.push("活动总额与 SKU 合计不一致");
+  }
+  return out;
+}
