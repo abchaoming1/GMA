@@ -20,21 +20,58 @@ const empty=label=>`<div class="empty">${icon("clipboard-list",24)}${label}</div
 const sumLine=(label,display,cls="")=>`<div class="pair ${cls}"><span>${label}</span><b>${display}</b></div>`;
 const adjacent=(a,b)=>Math.abs(a-b)<.005;
 let saveProblem="",lastSaved=null,undo=null,toastTimer;
+const SOURCE_KEY=STORE+"-sheet";
+function withGoals(snapshot,prior){
+  const next=copy(snapshot);
+  for(const k of ["targetGrowth","monthly","skuTargets","skuIncomeTargets"])if(prior[k]!=null)next[k]=copy(prior[k]);
+  return normalizeState(next);
+}
 function restore() {
   try {
     for (const k of [STORE,...PREVIOUS]) {
       const raw=localStorage.getItem(k);
       if (!raw) continue;
-      const data=normalizeState(JSON.parse(raw));
-      if(k===STORE) lastSaved=raw;
-      return data;
+      const prior=JSON.parse(raw);
+      if(k!==STORE)return withGoals(INITIAL_STATE,prior);
+      lastSaved=raw;
+      if(prior.source?.asOf<SNAPSHOT.asOf){
+        if(!prior.source.localChanges)return withGoals(INITIAL_STATE,prior);
+        saveProblem="网站快照已更新。本机有活动修改，备份后可在数据管理中载入新版。";
+      }
+      return normalizeState(prior);
     }
-  } catch {saveProblem="本地数据读取失败，当前显示发布版。请先备份并检查浏览器存储。"}
+  }catch{saveProblem="本机数据读取失败，当前显示发布版。请先备份。"}
   return normalizeState(INITIAL_STATE);
 }
+function sheetDialog(){
+  if(location.protocol==="file:"){toast("本地文件仅显示快照，请在网站中同步 Google 表格");return;}
+  let key="";
+  try{key=localStorage.getItem(SOURCE_KEY)||""}catch{}
+  modal("同步 Google 表格",`<p class="footnote">${key?"本浏览器已绑定原表。留空继续读取，填写可更换。":"首次使用请粘贴 GMA Sales Data 共享链接。"} 仅在本机读取，不回写、不更新公开网站。</p>
+    ${input("Google 表格链接","sheet","",'type="url" autocomplete="off" placeholder="https://docs.google.com/spreadsheets/..." '+(key?"":"required"))}
+    <p class="footnote">同步会替换本机活动和库存，保留增长率、月度和 SKU 目标。请先下载备份。</p>
+    <div id="syncInfo" role="status"></div>`,async fd=>{
+      const button=$("editForm").querySelector('[type="submit"]'),info=$("syncInfo");
+      try{
+        const url=fd.get("sheet").trim();
+        if(url)key=url.match(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/([\w-]{20,100})(?:\/|$)/)?.[1];
+        if(!key)throw Error("请填写有效的 Google 表格链接");
+        button.disabled=true;info.textContent="正在校验促销明细和场次汇总…";
+        const snapshot=await readGoogleSheet(key);
+        if(!info.isConnected||!$("editor").open)return;
+        const next=withGoals(snapshot,state),d=summarize(next);
+        info.textContent=`共 ${d.previous.length+d.events.length} 组 · 2026 年 ${num(d.now.qty)} 件 · 确认营收 ${money(d.now.income)} · 待补 ${d.now.pending} 场`;
+        if(confirm(info.textContent+"。替换本机活动和库存？")){
+          localStorage.setItem(SOURCE_KEY,key);
+          commit(next,"已同步至本机");
+        }
+      } catch(error){info.textContent=error.name==="TypeError"||error.name==="TimeoutError"?"读取失败，请检查网络和原表查看权限。原数据未变。":error.message}
+      finally{button.disabled=false}
+    },"读取并核对");
+}
 let state=restore(), data=summarize(state);
-const nav=[["home","经营总览","layout-dashboard"],["events","活动管理","calendar-days"],["products","产品分析","package"],["goals","目标管理","target"]];
-let view="home",chart="trend",metric="income",productTab="matrix",eventTab="list",year=2026,month=0,stage="all",search="",skuSearch="",onlyBehind=false,sort="qty",expanded=new Set();
+const nav=[["home","经营总览","layout-dashboard"],["events","活动管理","calendar-days"],["stock","促销余量","clipboard-list"],["products","产品分析","package"],["goals","目标管理","target"]];
+let view=typeof location!=="undefined"&&location.hash==="#stock"?"stock":"home",chart="trend",metric="income",productTab="matrix",eventTab="list",year=2026,month=0,stage="all",search="",skuSearch="",onlyBehind=false,sort="qty",expanded=new Set();
 const currentMonth=()=>new Date().getMonth()+1;
 const latest=()=>data.done.map(e=>e.endDate||e.startDate).filter(Boolean).sort().at(-1);
 function toast(message) {
@@ -49,6 +86,7 @@ function commit(next,message="已保存到本机",allowUndo=true) {
     if (saved!==lastSaved) throw Error("另一页面已更新数据，请刷新后再试");
     const updated=normalizeState(next);
     const calc=summarize(updated);
+    if(message.startsWith("已删除")||message==="已保存到本机"&&["rows2025","rows2026"].some(k=>JSON.stringify(updated[k])!==JSON.stringify(state[k])))updated.source.localChanges=true;
     const json=JSON.stringify(updated);
     localStorage.setItem(STORE,json);
     lastSaved=json;
@@ -61,7 +99,7 @@ function commit(next,message="已保存到本机",allowUndo=true) {
     toast(message);
   } catch(err) {
     const msg=err.name==='QuotaExceededError'?"浏览器空间不足，请先导出备份":err.message;
-    if ($("formError")) $("formError").textContent=msg;
+    if ($("editor").open && $("formError")) $("formError").textContent=msg;
     else toast(msg);
   }
 }
@@ -74,14 +112,14 @@ function header(){
 }
 function render() {
   header();
-  const subtitles={home:`2026 年度<span class="divider"></span>最近实绩 ${esc(latest()||"尚未录入")}`,events:"按活动开始月归属 · 实绩与排期分开统计",products:"2026 年实绩 · 对比 2025 全年",goals:"2026 年度 · 按 2025 活动总额和销量拆解"};
+  const subtitles={home:`2026 年度<span class="divider"></span>最近实绩 ${esc(latest()||"尚未录入")}`,events:"按活动开始月归属 · 实绩与排期分开统计",stock:"按促销场次追踪 · 截至 "+esc(asOf()),products:"2026 年实绩 · 对比 2025 全年",goals:"2026 年度 · 按 2025 活动总额和销量拆解"};
   $("main").innerHTML=`<div class="shell">${saveProblem?`<p class="notice">${esc(saveProblem)}</p>`:""}
     <div class="heading"><div><h1>${nav.find(t=>t[0]===view)[1]}</h1><div class="subtitle">${subtitles[view]}</div></div>
     <div class="actions"><button class="btn" data-action="excel">${icon("download")}导出 Excel</button>
       ${view==="goals"?`<button class="btn primary" data-action="goals">${icon("settings-2")}调整目标</button>`:`<button class="btn primary" data-action="new">${icon("plus",19)}新增活动</button>`}
     </div></div>
-    ${({home,events:eventsPage,products:productsPage,goals:targetsPage})[view]()}
-    <footer>GMA &nbsp; / &nbsp; ${esc(state.source.file)} <span>${icon('hard-drive',14)}修改保存在当前浏览器</span></footer></div>`;
+    ${({home,events:eventsPage,stock:stockPage,products:productsPage,goals:targetsPage})[view]()}
+    <footer>GMA &nbsp; / &nbsp; ${esc(state.source.file)} · ${esc(asOf())}${state.source.localChanges?" · 含本机修改":""} <span>${icon('hard-drive',14)}修改保存在当前浏览器</span></footer></div>`;
 }
 function metrics(items) {
   return `<div class="metrics">${items.map(([label,display,note,i,tint,action])=>`<button class="kpi" data-action="${action}">
@@ -93,13 +131,13 @@ function home(){
   const m=monthly[currentMonth()-1];
   const top=skus.filter(r=>r.qty>0).slice(0,5);
   const statement=m.count?`${m.count} 场实绩，营收 ${money(m.income)}，完成 ${pct(m.completion)}，售出 ${num(m.qty)} 件。`:
-    `尚无实绩记录，月度目标 ${money(m.goal)}，${num(m.q)} 件。`;
+    `${data.plans.filter(e=>e.month===m.month&&e.stage==="running").length} 场进行中，暂无已结束场次。月度目标 ${money(m.goal)}，${num(m.q)} 件。`;
   return metrics([
-    ["已录营收",money(now.income),`${done.length} 场活动 · 美元 USD`,"circle-dollar-sign","green","actuals"],
-    ["累计销量",num(now.qty),`成交均价 ${money(ratio(now.income,now.qty))}`,"shopping-bag","blue","ranking"],
+    ["已确认营收",money(now.income),`${done.length-now.pending} 场已确认 · ${now.pending} 场待补`,"circle-dollar-sign","green","actuals"],
+    ["累计销量",num(now.qty),`${done.length} 场已结束 · ${plans.filter(e=>e.stage==="running").length} 场进行中`,"shopping-bag","blue","ranking"],
     ["2025 Total Income",money(base.income),`全年 ${base.count} 场 · ${num(base.qty)} 件`,"calendar-check","gold","history"],
-    ["活动场次",num(data.events.length),`实绩 ${done.length} &nbsp; 已定 ${plans.filter(e=>e.stage==="confirmed").length} &nbsp; 暂定 ${plans.filter(e=>e.stage==="tentative").length}`,"calendar-days","purple","nav:events"]
-  ])+`<div class="grid">
+    ["活动场次",num(data.events.length),`已结束 ${done.length} &nbsp; 未结束 ${plans.length}`,"calendar-days","purple","nav:events"]
+  ])+(now.pending?`<div class="pending">${icon("circle-alert",16)} <span>${done.filter(e=>!present(e.income)).map(e=>esc(e.group||e.type)).join("、")} 营收待补${present(now.estimated)?" · 估算 "+money(now.estimated):""}，未计入完成率</span>${link("nav:stock","促销余量")}</div>`:"")+`<div class="grid">
     <section class="panel chartPanel"><div class="panelHead">${chartTabs()}${chart!=="water"?metricSwitch():""}</div>
       ${chart==="trend"?trend():chart==="water"?waterfall():channels()}
     </section>
@@ -160,17 +198,17 @@ function eventRows(rows,compact=false) {
     <span>活动日期</span><span>节目</span><span>产品</span>${compact?"":"<span>状态</span>"}<span>销量</span><span>${year===2025&&!compact?'2025 Total Income':'营收'}</span><span></span></div>
     ${rows.map(e=>{
       const sold=e.stage==="actual";
-      return `<button class="eventRow" data-action="event:${eventKey(e)}"><span>${dates(e)}</span><span>${channel(e.type)}</span>
+      return `<button class="eventRow" data-action="event:${eventKey(e)}"><span>${e.group?esc(e.group)+" · ":""}${dates(e)}</span><span>${channel(e.type)}</span>
         <span>${esc(e.models.join(' / '))}${compact?"":`<small>${e.rows.length} SKU</small>`}</span>
         ${compact?"":`<span>${badge(e.stage)} ${warnings(e).length?`<span class="flag" title="${esc(warnings(e).join(' / '))}">${icon("circle-alert",15)}</span>`:""}</span>`}
-        <span>${sold?num(e.qty):"—"}</span><b>${sold?money(e.income):"—"}</b>${icon("chevron-right",15)}</button>`;
+        <span>${sold?num(e.qty):"—"}</span><b>${sold?(present(e.income)?money(e.income):"待补"):"—"}</b>${icon("chevron-right",15)}</button>`;
     }).join("")}</div>`;
 }
 function eventsPage(){
   const src=year===2025?data.previous:data.events;
   return `<section class="panel"><div class="filters">${segmented("year",[[2026,"2026"],[2025,"2025"]],year)}
     ${segmented("eventTab",[["list","活动列表"],["timeline","时间轴"]],eventTab)}
-    <label class="search">${icon("search",16)}<input type="search" aria-label="搜索活动" placeholder="节目、型号或 SKU" id="search" value="${esc(search)}"></label>
+    <label class="search">${icon("search",16)}<input type="search" aria-label="搜索活动" placeholder="组号、节目或 SKU" id="search" value="${esc(search)}"></label>
     ${eventTab==="list"?`<select aria-label="按月份筛选" id="month">${options([[0,"全部月份"],...months.map(m=>[m,m+"月"])],month)}</select>`:""}
     <select aria-label="筛选活动" id="stage">${options([["all","全部状态"],...Object.entries(statusNames),["warn","待核对"]],stage)}</select>
     ${search||stage!=="all"||month?titleBtn("clear","清空筛选","rotate-ccw"):""}</div>
@@ -179,7 +217,7 @@ function eventsPage(){
 function filteredEvents(src){
   const rows=src.filter(e=>(eventTab!=="list"||!month||month===e.month) &&
     (stage==="all"||stage===e.stage||(stage==="warn"&&warnings(e).length)) &&
-    (e.type+" "+e.rows.map(r=>r.sku+" "+r.model).join(" ")).toLowerCase().includes(search.trim().toLowerCase()));
+    (e.group+" "+e.type+" "+e.rows.map(r=>r.sku+" "+r.model).join(" ")).toLowerCase().includes(search.trim().toLowerCase()));
   const t=totals(rows);
   return `<div class="strip"><span>共 <b>${rows.length}</b> 场</span><span>已录 <b>${t.count}</b> 场</span><span>销量 <b>${num(t.qty)}</b></span><span>营收 <b>${money(t.income)}</b></span>
     ${rows.some(e=>warnings(e).length)?`<button class="flag" data-action="review">${icon('circle-alert',15)} ${rows.filter(e=>warnings(e).length).length} 场待核对</button>`:""}</div>
@@ -190,8 +228,8 @@ function timeline(rows){
     <div class="calendar">${months.slice(offset,offset+6).map(m=>{
       const list=rows.filter(e=>e.month===m).reverse();
       return `<div class="calendarMonth"><div><b>${m}月</b> <small>${list.length} 场</small>${titleBtn('new:'+m,'新增'+m+'月活动','plus')}</div>
-        ${list.map(e=>`<button class="showItem" data-action="event:${eventKey(e)}"><strong>${dates(e)}</strong><div>${channel(e.type)} ${badge(e.stage)}</div>
-          ${e.rows.map(r=>`<span class="showSku">${esc(r.sku)}<small>${money(r.promoPrice)}${actual(r)?' · '+num(r.qty)+' 件':''}</small></span>`).join("")}</button>`).join("")}</div>`;
+        ${list.map(e=>`<button class="showItem" data-action="event:${eventKey(e)}"><strong>${esc(e.group)} ${dates(e)}</strong><div>${channel(e.type)} ${badge(e.stage)}</div>
+          ${e.rows.map(r=>`<span class="showSku">${esc(r.sku)}<small>${esc(r.warehouse)} ${money(r.promoPrice)}${actual(r)?' · '+num(r.qty)+' 件':''}</small></span>`).join("")}</button>`).join("")}</div>`;
     }).join("")}</div></div>`).join("");
 }
 function table(headers,rows){
@@ -199,7 +237,7 @@ function table(headers,rows){
   return `<div class="scroll"><table class="${headers.length>4?"responsive":""}"><thead><tr>${headers.map(t=>`<th>${t}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 function productsPage(){
-  return `<section class="panel"><div class="filters">${segmented("productTab",[["matrix","产品矩阵"],["rank","SKU 排名"],["pareto","销量 Pareto"],["inventory","库存快照"]],productTab)}
+  return `<section class="panel"><div class="filters">${segmented("productTab",[["matrix","产品矩阵"],["rank","SKU 排名"],["pareto","销量 Pareto"]],productTab)}
     ${["rank","matrix"].includes(productTab)?`<label class="filterCheck"><input type="checkbox" id="behind" ${onlyBehind?"checked":""}>仅未达标</label>`:""}
     ${productTab==="rank"?`<select id="sort" aria-label="排序">${options([["qty","按销量"],["income","按营收"],["gap","按营收缺口"]],sort)}</select>`:""}
     ${productTab==="pareto"?"":`<label class="search">${icon("search",16)}<input id="skuSearch" aria-label="搜索 SKU" placeholder="搜索 SKU 或型号" value="${esc(skuSearch)}"></label>`}</div>
@@ -208,11 +246,6 @@ function productsPage(){
 function productResult(){
   if(productTab==="pareto") return pareto();
   const match=r=>(r.sku+" "+r.model).toLowerCase().includes(skuSearch.trim().toLowerCase());
-  if(productTab==="inventory"){
-    const rows=state.inventory2026.filter(match);
-    return `<div class="strip">历史库存快照 · ${rows.length} 条 <span>不同日期不合计</span><span class="flag">${rows.filter(stockMismatch).length} 条待核对</span></div>`+
-      table(["SKU","型号","快照日期","原库存","调入","记录合计","原库存 + 调入",""], rows.map(r=>[esc(r.sku),esc(r.model),esc(r.date||"未提供"),num(r.originalInventory),num(r.transferInventory),num(r.totalInventory),`<span class="${stockMismatch(r)?"flag":""}">${num(stockTotal(r))}</span>`,titleBtn("inventory:"+state.inventory2026.indexOf(r),"编辑库存","pencil")]));
-  }
   const skus=data.skus.filter(r=>match(r)&&(!onlyBehind||r.behind));
   if(!skus.length) return empty("当前筛选下没有匹配的 SKU");
   const skuBtn=r=>`<button class="link" data-action="sku:${data.skus.indexOf(r)}">${esc(r.sku)}${icon("pencil",14)}</button>`;
@@ -222,7 +255,7 @@ function productResult(){
   if(productTab==="rank"){
     const sorted=skus.sort((a,b)=>sort==="gap"?(b.goal-b.income)-(a.goal-a.income):b[sort]-a[sort]);
     return note+table(["SKU","最新单价","销量","销量目标","销量完成","营收","营收目标","营收完成","营收缺口","销量缺口","2025 Total Income"],sorted.map(r=>[
-      skuBtn(r),money(r.price),num(r.qty),num(r.q),pct(ratio(r.qty,r.q)),money(r.income),money(r.goal),pct(ratio(r.income,r.goal)),money(Math.max(0,r.goal-r.income)),num(Math.max(0,r.q-r.qty)),money(r.baseline)
+      skuBtn(r),money(r.price),num(r.qty),num(r.q),pct(ratio(r.qty,r.q)),r.pending?"待补":money(r.income),money(r.goal),r.pending?"—":pct(ratio(r.income,r.goal)),r.pending?"—":money(Math.max(0,r.goal-r.income)),num(Math.max(0,r.q-r.qty)),money(r.baseline)
     ]));
   }
   const families=Array.from(by(skus,r=>r.family),([family,rows])=>({family,rows,qty:sum(rows,"qty"),q:sum(rows,"q"),goal:moneySum(rows,"goal"),income:moneySum(rows,"income")}));
@@ -232,9 +265,9 @@ function productResult(){
     return `<div class="family"><button class="familyHead" data-action="expand:${id}" aria-expanded="${open}">
       <strong>${icon(open?"chevron-down":"chevron-right")}${esc(f.family)} <small>${f.rows.length} SKU</small></strong>
       <span><small>各 SKU 最新单价</small>${prices.length?money(lo)+(hi!==lo?" – "+money(hi):""):"—"}</span>
-      <span><small>销量</small>${num(f.qty)}</span><span><small>营收</small>${money(f.income)}</span>
+      <span><small>销量</small>${num(f.qty)}</span><span><small>营收</small>${money(f.income)}${f.rows.some(r=>r.pending)?" · 待补":""}</span>
       <span><small>销量完成</small>${pct(ratio(f.qty,f.q))}</span><span><small>营收完成</small>${pct(ratio(f.income,f.goal))}</span>
-    </button>${open?table(["SKU","型号","最近活动","单价","成交均价","销量 / 目标","营收 / 目标","2025 销量","2025 Total Income"],f.rows.map(r=>[skuBtn(r),esc(r.model),esc(startOf(r.latest)),money(r.price),money(r.avg),num(r.qty)+" / "+num(r.q),money(r.income)+" / "+money(r.goal),num(r.qty25),money(r.baseline)])):""}</div>`;
+    </button>${open?table(["SKU","型号","最近活动","单价","成交均价","销量 / 目标","营收 / 目标","2025 销量","2025 Total Income"],f.rows.map(r=>[skuBtn(r),esc(r.model),esc(startOf(r.latest)),money(r.price),money(r.avg),num(r.qty)+" / "+num(r.q),(r.pending?"待补":money(r.income))+" / "+money(r.goal),num(r.qty25),money(r.baseline)])):""}</div>`;
   }).join("");
 }
 function pareto(){
@@ -253,12 +286,73 @@ function targetsPage(){
   const {target,qtyTarget,monthly,allocationGap,qtyGap}=data;
   return `<section class="panel"><div class="strip"><span>年度营收 <b>${money(target)}</b></span><span>年度销量 <b>${num(qtyTarget)}</b></span>
     <span class="${allocationGap||qtyGap?"flag":"positive"}">${allocationGap||qtyGap?`待分配（负值为超配） ${money(allocationGap)} / ${qtyGap} 件`:"月度合计与年度目标一致"}</span></div>
-    ${table(["月份","2025 Total Income","营收目标","已录营收","营收达成","营收缺口","销量目标","已录销量","销量达成","实绩场次"],monthly.map(m=>[
-      link("month:"+m.month,m.month+" 月"),money(m.old.income),money(m.goal),m.count?money(m.income):"未录入",
+    ${table(["月份","2025 Total Income","营收目标","确认营收","营收达成","营收缺口","销量目标","已录销量","销量达成","实绩场次"],monthly.map(m=>[
+      link("month:"+m.month,m.month+" 月"),money(m.old.income),money(m.goal),m.pending===m.count&&m.count?"待补":m.count?money(m.income):"未录入",
       `<b class="${warn(m.completion)}">${pct(m.completion)}</b>`,money(Math.max(0,m.goal-m.income)),num(m.q),m.count?num(m.qty):"—",
       `<b class="${warn(m.qtyCompletion)}">${pct(m.qtyCompletion)}</b>`,m.count
     ]))}
     <p class="footnote">已录月份完成率低于 80% 标红。无实绩月份保留目标，未录入的金额不作零成交判断。</p></section>`;
+}
+
+
+let stockYear=2026,stockTab="latest",stockFilter="all",stockSearch="";
+const stockLabels={planned:"已排期",ready:"优先复核",review:"差异待核",running:"再次促销中",stale:"历史余量",clear:"已清完"};
+const stockEvents=()=>stockYear===2026?data.events:data.previous;
+const asOf=()=>state.source.asOf||SNAPSHOT.asOf;
+const stockReport=()=>inventoryReport(stockEvents(),asOf());
+function stockPage(){
+  const report=stockReport(), count=k=>report.latest.filter(t=>t.status===k).length;
+  return metrics([
+    ["近期余量",num(report.qty)+" 件",report.ready.length+" 条记录 · 90 天内","package","green","stockFilter:ready"],
+    ["历史余量",num(sum(report.latest.filter(t=>t.status==="stale"),"end"))+" 件",count("stale")+" 条记录 · 超过 90 天","calendar-days","blue","stockFilter:stale"],
+    ["差异待核",report.flagged+" 条","不计入近期余量","circle-alert","gold","stockFilter:review"],
+    ["进行中",report.active.length+" 场",count("running")+" 条上场余量暂缓","calendar-check","purple","stockTab:active"]
+  ])+`<section class="panel"><div class="filters">
+    ${segmented("stockYear",[[2026,"2026"],[2025,"2025"]],stockYear)}
+    ${segmented("stockTab",[["latest","待清清单"],["shows","逐场余量"],["active","进行中"]],stockTab)}
+    ${stockTab==="latest"?`<select id="stockFilter" aria-label="库存状态">${options([["all","全部状态"],...Object.entries(stockLabels)],stockFilter)}</select>`:""}
+    <label class="search">${icon("search",16)}<input id="stockSearch" type="search" placeholder="搜索 SKU、节目或组号" value="${esc(stockSearch)}" aria-label="搜索库存"></label>
+  </div><div id="stockResult">${stockResult(report)}</div></section>`;
+}
+function stockResult(report){
+  const match=(e,r)=>[r.sku,r.model,r.warehouse,e.type,e.group].join(" ").toLowerCase().includes(stockSearch.trim().toLowerCase());
+  const show=e=>link("event:"+eventKey(e),esc(e.group||e.type)+" · "+dates(e));
+  if(stockTab==="latest"){
+    const list=report.latest.filter(t=>(stockFilter==="all"||stockFilter===t.status)&&match(t.e,t.r));
+    const hint=`<div class="strip">${list.length} 条 · 年内各 SKU 取最近结束的一场，按仓分列。期末数不等于实时可售库存，再促前请核实。</div>`;
+    return hint+(list.length?table(["SKU / 仓库","最近场次","活动价","期初","售出","售罄率","期末剩余","状态","下一步"],list.map(t=>[
+      `<b>${esc(t.r.sku)}</b> ${esc(t.r.warehouse)}`,show(t.e),money(t.r.promoPrice),num(t.begin),num(t.r.qty),
+      pct(t.rate),`<b class="balance">${num(t.end)}</b>`,`<span class="stockTag ${t.status}">${stockLabels[t.status]}</span>`,
+      t.status==="ready"&&stockYear===2026?link("repeat:"+report.latest.indexOf(t),"拟再促"):
+        t.status==="review"?link("event:"+eventKey(t.e),t.delta?"差 "+num(t.delta)+" 件":"核对明细"):t.status==="running"?link("stockTab:active","查排期"):t.status==="planned"?link("nav:events","查排期"):link("event:"+eventKey(t.e),"明细")
+    ])):empty("没有符合条件的库存记录"));
+  }
+  const active=stockTab==="active";
+  const shows=(active?report.active:stockEvents().filter(e=>e.stage==="actual")).filter(e=>e.lines.some(r=>match(e,r)));
+  if(!shows.length)return empty(active?"当前没有进行中的活动":"未找到已结束的活动");
+  return `<div class="strip">${shows.length} 场 · ${active?"未结算，不预扣上场余量":"各场独立记录，跨场不累加。差额 = 期初 − 销量 − 期末"}</div>`+
+    shows.map((e,i)=>{
+      const rows=e.lines.map(r=>({...r,begin:r.beginInventory??r.inventory??null}));
+      const start=completeSum(rows,"begin"),end=completeSum(rows,"endInventory");
+      const detail=rows.map(r=>{
+        const line=[esc(r.sku),esc(r.warehouse||"未注明"),money(r.promoPrice),num(r.begin)];
+        if(active)return line;
+        const diff=[r.begin,r.endInventory,r.qty].every(present)?r.begin-r.qty-r.endInventory:null;
+        return [...line,num(r.qty),pct(ratio(r.qty,r.begin)),`<b>${num(r.endInventory)}</b>`,`<span class="${diff?"flag":""}">${num(diff)}</span>`];
+      });
+      return `<details class="stockShow" ${!i||active?"open":""}><summary>${icon("chevron-right",15)}
+        <b>${esc(e.group)} ${dates(e)}</b> ${channel(e.type)}<span>${esc(e.models.join(" / "))}</span>
+        <span>期初 ${num(start)}</span>${active?badge(e.stage):`<span>售出 ${num(e.qty)} · ${pct(ratio(e.qty,start))}</span><b class="balance">剩余 ${num(end)}</b>`}</summary>
+        ${table(["SKU","仓库","单价","期初",...(active?[]:["销量","售罄率","期末","差额"])],detail)}
+        ${link("event:"+eventKey(e),"查看活动")}</details>`;
+    }).join("");
+}
+function repeatPromotion(idx){
+  const t=stockReport().latest[idx];
+  if(!t||t.status!=="ready")return;
+  const r=t.r;
+  editEvent(null,currentMonth(),{sku:r.sku,model:r.model,warehouse:r.warehouse,promoPrice:r.promoPrice,beginInventory:t.end,
+    settlementNote:"参考 "+t.group+" 期末 "+t.end+" 件，再促前须复核可用量"});
 }
 
 let submitHandler=null,dirty=false;
@@ -294,15 +388,15 @@ const readN=(fd,k)=>present(fd.get(k))?Number(fd.get(k)):null;
 const errIf=(condition,message)=>{if(condition) throw Error(message)};
 function showEvent(e){
   const sold=e.stage==="actual",old=e.year===2025,checks=warnings(e);
-  const labels=["SKU","型号","单价","期初","期末","QTY",old?"2025 Total Income":"Total Income","First Payment","Second Payment","Actual Rev","返点率","退货假设"];
-  const fields=r=>[esc(r.sku),esc(r.model),money(r.promoPrice),num(r.beginInventory??r.inventory),num(r.endInventory),num(r.qty),money(r.income),...paymentFields.map(k=>money(r[k])),pct(r.rebateRate),pct(r.assumedReturnsRatio)];
+  const labels=["SKU","型号 / 仓库","单价","期初","期末","QTY",old?"2025 Total Income":"Total Income","First Payment","Second Payment","Actual Rev","返点率","退货假设"];
+  const fields=r=>[esc(r.sku),esc([r.model,r.warehouse].filter(Boolean).join(" / ")),money(r.promoPrice),num(r.beginInventory??r.inventory),num(r.endInventory),num(r.qty),money(r.income),...paymentFields.map(k=>money(r[k])),pct(r.rebateRate),pct(r.assumedReturnsRatio)];
   if(old) labels.push("原始报价","原始 Rev","退货率","退货量（活动）");
   const body=`<div class="strip">${badge(e.stage)} ${esc(e.models.join(" / "))} · ${e.rows.length} SKU</div>
     ${sold?`<div class="details">${[["销量",num(e.qty)],["营收",money(e.income)],["首笔返点",money(e.firstPayment)],["第二笔返点",money(e.secondPayment)],["实际利润",money(e.actualRev)]].map(([l,v])=>`<span>${l}<b>${v==="—"?"待提供":v}</b></span>`).join("")}</div>`:""}
     ${checks.length?`<p class="notice">${esc(checks.join(" · "))}</p>`:""}
     ${table(labels,e.lines.map(r=>[...fields(r),...(old?[esc(r.priceText),money(r.grossRev),pct(r.originalReturnsRatio),num(r.originalReturnsAmount)]:[])]))}
-    <p class="footnote">${esc(e.rows[0].settlementNote|| (old?"2025 年按活动总额计入，SKU 按原始 Rev 占比分摊。":sold?"原表拆分的返点为分摊值，付款状态以实际结算为准。":"计划活动未计入销售实绩。"))}</p>`;
-  modal(e.type+" · "+e.year+" 年 "+dates(e),body,null,"",true,
+    <p class="footnote">${esc(e.rows[0].settlementNote|| (old?"2025 年按活动总额计入，SKU 按原始 Rev 占比分摊。":sold?"SKU 营收与结算金额按明细销售额或单价 × 销量占比分摊，以场次汇总为准。":"计划活动未计入销售实绩。"))}</p>`;
+  modal((e.group?e.group+" · ":"")+e.type+" · "+e.year+" 年 "+dates(e),body,null,"",true,
     `<button class="btn danger" data-action="delete:${eventKey(e)}">${icon("trash-2")}删除</button><button class="btn primary" data-action="edit:${eventKey(e)}">${icon("pencil")}编辑活动</button>`);
 }
 function lineEditor(r,id){
@@ -311,7 +405,7 @@ function lineEditor(r,id){
   const full='min=0 step=1',text='type="text"';
   const paid=k=>input(({firstPayment:"First Payment",secondPayment:"Second Payment",actualRev:"Actual Rev"})[k],p+k,present(r[k])?dollars(r[k]):"",`placeholder="待提供" ${k==="actualRev"?"":"min=0"}`);
   return `<fieldset data-line="${id}"><div class="lineTop"><b>${esc(r.sku||"新增 SKU")}</b>${titleBtn("remove","移除此 SKU","trash-2")}</div>
-    <div class="formgrid">${f("SKU","sku",text+' required list="knownSkus"')}${f("型号","model",text)}
+    <div class="formgrid">${f("SKU","sku",text+' required list="knownSkus"')}${f("型号","model",text)}${f("仓库","warehouse",text)}
       ${f("活动单价","promoPrice")}${f("期初库存","beginInventory",full)}${f("期末库存","endInventory",full)}
       ${f("销量 QTY","qty",full)}${f("营收 Total Income","totalIncome")}
       <button class="btn calc" data-action="calc" type="button">按单价计算</button></div>
@@ -320,19 +414,19 @@ function lineEditor(r,id){
       ${input("退货假设 %",p+"assumedReturnsRatio",present(r.assumedReturnsRatio)?dollars(100*r.assumedReturnsRatio):"","min=0 max=100")}</div></details>
     </fieldset>`;
 }
-function editEvent(e,selectedMonth){
-  const y=e?.year || (view==="events"?year:2026), old=y===2025;
-  const start=e?.startDate || `${y}-${String(selectedMonth||currentMonth()).padStart(2,'0')}-01`;
-  const seed=e?.rows || [{}];
-  const oldFields=old?`<h3>2025 活动汇总</h3><div class="formgrid">
-    ${input("2025 Total Income","groupTotalIncome",e?.income,"min=0")}
+function editEvent(e,selectedMonth,draft){
+  const y=e?.year || (view==="events"?year:view==="stock"?stockYear:2026), old=y===2025,grouped=old||e?.rows[0].sheetGroup;
+  const start=e?.startDate || (draft&&new Date().getFullYear()===y?new Date().toLocaleDateString("sv-SE"):null) || `${y}-${String(selectedMonth||currentMonth()).padStart(2,'0')}-01`;
+  const seed=e?.rows || [draft||{}];
+  const oldFields=grouped?`<h3>${y} 活动汇总 · ${esc(e?.group)}</h3><div class="formgrid">
+    ${input("确认营收 Total Income","groupTotalIncome",e?.income,"min=0")}
     ${paymentFields.map(k=>input(({firstPayment:"第一笔返点",secondPayment:"第二笔返点",actualRev:"实际利润"})[k],k,e?.[k],"step=any")).join("")}
     ${input("实际退货率 %","returns",present(e?.rows[0].originalReturnsRatio)?e.rows[0].originalReturnsRatio*100:"","min=0 max=100 step=any")}
     ${input("退货量","amount",e?.rows[0].originalReturnsAmount,"min=0 step=1")}</div>`:"";
   const oldLine=(r,id)=>`<fieldset data-line="${id}"><div class="lineTop"><b>${esc(r.sku||"新增 SKU")}</b>${titleBtn("remove","移除此 SKU","trash-2")}</div><div class="formgrid">
-    ${[["SKU","sku",'type="text" required'],["型号","model",'type="text"'],["原始报价","priceText",'type="text"'],["活动单价","promoPrice"],["期初库存","inventory","min=0 step=1"],["销量","qty","min=0 step=1 required"],["原始 Rev","totalIncome","min=0 required"]].map(([l,k,opt])=>input(l,"l"+id+"_"+k,r[k],opt)).join("")}
+    ${[["SKU","sku",'type="text" required'],["型号","model",'type="text"'],["仓库","warehouse",'type="text"'],["活动单价","promoPrice"],["期初库存","beginInventory","min=0 step=1"],["期末库存","endInventory","min=0 step=1"],["销量","qty","min=0 step=1"],["SKU 原始销售额","totalIncome","min=0"]].map(([l,k,opt])=>input(l,"l"+id+"_"+k,r[k],opt)).join("")}
     <button class="btn calc" type="button" data-action="calc">按单价计算</button></div></fieldset>`;
-  const editor=old?oldLine:lineEditor;
+  const editor=grouped?oldLine:lineEditor;
   const content=`<div class="formgrid">
     ${input("活动类型","type",e?.type||"GMA",'type="text" required list="knownTypes"')}
     <datalist id="knownTypes">${["GMA","VIEW","LIVE","Secret Sales"].map(s=>`<option value="${s}">`).join("")}</datalist>
@@ -343,35 +437,38 @@ function editEvent(e,selectedMonth){
     <datalist id="knownSkus">${data.skus.map(r=>`<option value="${esc(r.sku)}">`).join("")}</datalist>
     <div id="lines">${seed.map(editor).join("")}</div>
     <button type="button" class="btn" id="addLine">${icon("plus")}添加 SKU</button>
-    ${old?"":input("结算备注","notes",e?.rows[0]?.settlementNote,'type="text"')}`;
+    ${old?"":input("结算备注","notes",seed[0]?.settlementNote,'type="text"')}`;
   modal((e?"编辑":"新增")+"活动 · "+y,content,fd=>{
     const type=fd.get("type").trim(),date=fd.get("start"),end=fd.get("end"),status=old?"actual":fd.get("stage");
     errIf(!type||end&&end<date,"请核对节目名称和起止日期");
     const next=copy(state),key="rows"+y;
     const remaining=state[key].filter(r=>!e||!e.rows.includes(r));
     const fields={year:y,month:+date.slice(5,7),type,startDate:date,endDate:end,stage:status,isActual:status==="actual",status:statusNames[status]};
-    errIf(remaining.some(r=>identity(r)===identity(fields)),"该节目和时间已有活动，请在原活动内修改 SKU");
+    errIf(!e?.group&&remaining.some(r=>identity(r)===identity(fields)),"该节目和时间已有活动，请在原活动内修改 SKU");
     const ids=[...$("lines").querySelectorAll("fieldset")].map(el=>+el.dataset.line);
     const unique=new Set(), prefix="edit-"+Date.now();
     const rows=ids.map((id,i)=>{
       const original=seed[id]||{},p="l"+id+"_";
       const row={...original,...fields,id:original.id||prefix+"-"+i,sku:fd.get(p+"sku").trim().toUpperCase(),model:fd.get(p+"model").trim()};
-      errIf(!row.sku||unique.has(row.sku),"同场 SKU 不可空白或重复");
-      unique.add(row.sku);
+      row.warehouse=fd.get(p+"warehouse")?.trim()||"";
+      const slot=row.sku+"|"+row.warehouse;
+      errIf(!row.sku||unique.has(slot),"请核对 SKU，同一仓库内不可重复");
+      unique.add(slot);
       for(const k of ["promoPrice","qty","totalIncome","beginInventory","endInventory","inventory",...paymentFields]) {
         if(!fd.has(p+k)) continue;
         const v=readN(fd,p+k);
         row[k]=paymentFields.includes(k)&&present(original[k])&&v===dollars(original[k])?original[k]:v;
       }
-      errIf(status==="actual"&&(!present(row.qty)||!present(row.totalIncome)),"已录实绩必须填写每个 SKU 的销量和营收");
+      errIf(status==="actual"&&(!present(row.qty)||(!grouped&&!present(row.totalIncome))),"已录实绩必须填写每个 SKU 的销量和营收");
       errIf(status!=="actual"&&(row.qty||row.totalIncome||paymentFields.some(k=>row[k])),"有销售或结算数据，请选择「已录实绩」或清空金额和销量");
       row.grossRev=row.totalIncome;
       row.effectivePromoPrice=row.promoPrice;
-      if(old) {
+      if(grouped) {
+        row.sheetGroup=true;
         row.groupId=e?.rows[0].groupId||prefix;
         row.date=date;
         row.isGroupStart=i===0;
-        row.priceText=fd.get(p+"priceText");
+        row.settlementNote=fd.get("notes");
         row.originalReturnsRatio=present(fd.get("returns"))?+fd.get("returns")/100:null;
         row.originalReturnsAmount=readN(fd,"amount");
       }else{
@@ -381,8 +478,10 @@ function editEvent(e,selectedMonth){
       }
       return row;
     });
-    if(old){
-      const groupTotal=readN(fd,"groupTotalIncome")??moneySum(rows,"totalIncome");
+    if(grouped){
+      const groupTotal=readN(fd,"groupTotalIncome");
+      errIf(!e&&old&&!present(groupTotal),"请填写场次确认营收");
+      errIf(status!=="actual"&&groupTotal,"进行中或排期不计入实绩");
       for(const row of rows) {row.groupTotalIncome=groupTotal;row.totalQty=sum(rows,"qty");}
       for(const k of paymentFields) {
         const group=readN(fd,k), parts=allocate(group,rows.map(r=>r.totalIncome));
@@ -415,17 +514,6 @@ function editSku(i){
     }
     commit(next);
   },"保存目标");
-}
-function editInventory(i){
-  const r=state.inventory2026[i];
-  modal(r.sku+" · 库存",`<div class="formgrid two">${input("原库存","original",r.originalInventory,"min=0 step=1 required")}${input("调入数量","transfer",r.transferInventory,"step=1 required")}${input("快照日期","date",r.date,'type="date"')}</div>`,fd=>{
-    const next=copy(state),row=next.inventory2026[i];
-    row.originalInventory=+fd.get("original");row.transferInventory=+fd.get("transfer");
-    if (row.originalInventory!==r.originalInventory || row.transferInventory!==r.transferInventory) row.totalInventory=stockTotal(row);
-    row.date=fd.get("date");
-    errIf(row.totalInventory<0,"合计库存不能为负数");
-    commit(next);
-  });
 }
 function editGoals(){
   const changed=fd=>{
@@ -462,11 +550,13 @@ function backup(){
 }
 function manage(){
   modal("数据管理",`<div class="manage">
+    <button data-action="sheet">${icon("database")}同步 Google 表格<span>仅本机</span></button>
+    <button data-action="forget">${icon("rotate-ccw")}解除本机表格绑定</button>
     <button data-action="excel">${icon("file-spreadsheet")}导出 Excel 报表<span>.xlsx</span></button>
     <button data-action="backup">${icon("download")}下载本机备份<span>.json</span></button>
     <button data-action="import">${icon("upload")}从备份恢复<span>.json</span></button>
-    <button data-action="reset" class="danger">${icon("rotate-ccw")}恢复网站初始数据</button>
-    </div><p class="footnote">修改仅保存在当前浏览器，恢复前可下载完整备份。原始工作簿 ${esc(state.source.generatedAt)}，文字报告补录 ${esc(state.source.manualUpdatedAt||"无")}。</p>`);
+    <button data-action="reset" class="danger">${icon("rotate-ccw")}载入网站快照（保留目标）</button>
+    </div><p class="footnote">修改仅保存在当前浏览器，恢复前可下载完整备份。当前数据 ${esc(asOf())} · 网站快照 ${esc(SNAPSHOT.asOf)}。</p>`);
 }
 async function excel(){
   const sheets=[],columns=[],workbook=[];
@@ -487,17 +577,21 @@ async function excel(){
   sheet("年度概览",["年度","实绩场次","销量","Total Income","营收目标","销量目标","营收完成率","销量完成率"],[
     ["2025",data.base.count,data.base.qty,data.base.income],["2026",data.now.count,data.now.qty,data.now.income,data.target,data.qtyTarget,ratio(data.now.income,data.target),ratio(data.now.qty,data.qtyTarget)]]);
   sheet("月度目标",["月份","2025 Total Income","营收目标","已录营收","营收完成率","营收缺口","销量目标","已录销量","销量完成率","实绩场次","计划场次",...finance],
-    data.monthly.map(m=>[m.month,m.old.income,m.goal,m.count?m.income:null,m.completion,Math.max(0,dollars(m.goal-m.income)),m.q,m.count?m.qty:null,m.qtyCompletion,m.count,m.plans,...paymentFields.map(k=>m[k])]));
-  sheet("活动汇总",["年份","月份","节目","开始","结束","状态","产品","销量","Total Income",...finance,"待核对","备注"],acts.map(e=>[e.year,e.month,e.type,e.startDate,e.endDate,statusNames[e.stage],e.models.join(" / "),e.stage==="actual"?e.qty:null,e.stage==="actual"?e.income:null,...paymentFields.map(k=>e[k]),warnings(e).join(" / "),e.rows[0].settlementNote]));
+    data.monthly.map(m=>[m.month,m.old.income,m.goal,m.count>m.pending?m.income:null,m.completion,Math.max(0,dollars(m.goal-m.income)),m.q,m.count?m.qty:null,m.qtyCompletion,m.count,m.plans,...paymentFields.map(k=>m[k])]));
+  sheet("活动汇总",["年份","月份","节目","开始","结束","状态","产品","销量","Total Income",...finance,"待核对","备注","组号","待确认估算"],acts.map(e=>[e.year,e.month,e.type,e.startDate,e.endDate,statusNames[e.stage],e.models.join(" / "),e.stage==="actual"?e.qty:null,e.stage==="actual"?e.income:null,...paymentFields.map(k=>e[k]),warnings(e).join(" / "),e.rows[0].settlementNote,e.group,e.stage==="actual"&&e.income==null?e.estimate:null]));
   for(const y of [2025,2026]){
-    sheet(y+" Data",["年份","月份","节目","开始","结束","状态","SKU","Model","Promo Price","期初库存","期末库存","QTY",y===2025?"2025 Total Income":"Total Income",...finance,"返点率","退货假设率","退货率","活动退货量（首行）","原始报价","原始 Rev","备注","付款状态","报告时区","数据截至","测试单件数"],
-      acts.filter(e=>e.year===y).flatMap(e=>e.lines.map((r,i)=>[y,e.month,e.type,e.startDate,e.endDate,statusNames[e.stage],r.sku,r.model,r.promoPrice,r.beginInventory??r.inventory,r.endInventory,actual(r)?r.qty:null,r.income,...paymentFields.map(k=>actual(r)?r[k]:null),r.rebateRate,r.assumedReturnsRatio,r.originalReturnsRatio,i?null:r.originalReturnsAmount,r.priceText,r.grossRev,r.settlementNote,r.paymentStatus,r.reportTimezone,r.dataAsOf,r.testOrders])));
+    sheet(y+" Data",["年份","月份","节目","开始","结束","状态","SKU","Model","Promo Price","期初库存","期末库存","QTY",y===2025?"2025 Total Income":"Total Income",...finance,"返点率","退货假设率","退货率","活动退货量（首行）","原始报价","原始 Rev","备注","付款状态","报告时区","数据截至","测试单件数","组号","仓库"],
+      acts.filter(e=>e.year===y).flatMap(e=>e.lines.map((r,i)=>[y,e.month,e.type,e.startDate,e.endDate,statusNames[e.stage],r.sku,r.model,r.promoPrice,r.beginInventory??r.inventory,r.endInventory,actual(r)?r.qty:null,r.income,...paymentFields.map(k=>actual(r)?r[k]:null),r.rebateRate,r.assumedReturnsRatio,r.originalReturnsRatio,i?null:r.originalReturnsAmount,r.priceText,r.grossRev,r.settlementNote,r.paymentStatus,r.reportTimezone,r.dataAsOf,r.testOrders,e.group,r.warehouse])));
   }
   let total=0;
-  sheet("SKU 排名",["系列","SKU","型号","最新单价","2025 销量","2025 Total Income","销量","销量目标","销量完成率","累计销量占比","营收","营收目标","营收完成率","营收缺口"],data.skus.map(r=>[r.family,r.sku,r.model,r.price,r.qty25,r.baseline,r.qty,r.q,ratio(r.qty,r.q),ratio(total+=r.qty,data.now.qty),r.income,r.goal,ratio(r.income,r.goal),Math.max(0,dollars(r.goal-r.income))]));
+  sheet("SKU 排名",["系列","SKU","型号","最新单价","2025 销量","2025 Total Income","销量","销量目标","销量完成率","累计销量占比","营收","营收目标","营收完成率","营收缺口"],data.skus.map(r=>[r.family,r.sku,r.model,r.price,r.qty25,r.baseline,r.qty,r.q,ratio(r.qty,r.q),ratio(total+=r.qty,data.now.qty),r.pending&&!r.income?null:r.income,r.goal,r.pending?null:ratio(r.income,r.goal),r.pending?null:Math.max(0,dollars(r.goal-r.income))]));
   sheet("产品矩阵",["系列","销量","销量目标","营收","营收目标","2025 Total Income"],Array.from(by(data.skus,r=>r.family),([f,rs])=>[f,sum(rs,"qty"),sum(rs,"q"),moneySum(rs,"income"),moneySum(rs,"goal"),moneySum(rs,"baseline")]));
   sheet("活动类型",["节目","实绩场次","销量","营收"],data.types.map(t=>[t.type,t.count,t.qty,t.income]));
-  sheet("库存快照",["SKU","型号","快照日期","原库存","调入","合计库存","重算库存","核对状态"],state.inventory2026.map(r=>[r.sku,r.model,r.date,r.originalInventory,r.transferInventory,r.totalInventory,stockTotal(r),stockMismatch(r)?"待核对":"一致"]));
+  const stock=inventoryReport(data.events,asOf());
+  sheet("待清清单",["SKU","仓库","组号","最近场次","促销价","期初库存","销量","期末库存","售罄率","库存差额","状态"],
+    stock.latest.map(t=>[t.r.sku,t.r.warehouse,t.group,t.date,t.r.promoPrice,t.begin,t.r.qty,t.end,t.rate,t.delta,stockLabels[t.status]]));
+  sheet("逐场余量",["年份","组号","类型","开始","结束","SKU","仓库","促销价","期初库存","销量","期末库存","售罄率","库存差额"],
+    inventoryReport(acts,asOf()).history.map(t=>[t.e.year,t.group,t.e.type,t.e.startDate,t.e.endDate,t.r.sku,t.r.warehouse,t.r.promoPrice,t.begin,t.r.qty,t.end,t.rate,t.delta]));
   try {
     await writeXlsxFile(workbook,{sheets,columns,fileName:"GMA_2026_销售看板.xlsx",stickyRowsCount:1});
     toast("Excel 报表已生成");
@@ -505,6 +599,7 @@ async function excel(){
 }
 function go(next){
   view=next;
+  if(location.protocol!=="file:")history.replaceState(null,"",location.pathname+location.search+(view==="stock"?"#stock":""));
   render();
   window.scrollTo(0,0);
 }
@@ -521,14 +616,14 @@ document.addEventListener("click",ev=>{
   const e=[...data.events,...data.previous].find(t=>eventKey(t)===v);
   switch(action){
     case "nav":
-      clearFilters(); clearSkus(); productTab="matrix";go(v);break;
+      stockSearch="";stockFilter="all";stockYear=2026;stockTab="latest";clearFilters(); clearSkus(); productTab="matrix";go(v);break;
     case "close":closeModal();break;
     case "undo": if(undo)commit(undo,"已撤销上次修改",false);break;
     case "manage":manage();break;
     case "backup":backup();break;
     case "import":$("importFile").click();break;
     case "excel":excel();break;
-    case "reset":if(confirm("恢复发布版数据并替换本机修改？可撤销一次。"))commit(INITIAL_STATE,"已恢复发布版");break;
+    case "reset":if(confirm("恢复发布版数据并替换本机修改？可撤销一次。"))commit(withGoals(INITIAL_STATE,state),"已恢复发布版");break;
     case "chart":chart=v;if(chart==="water")metric="income";render();break;
     case "metric":metric=v;render();break;
     case "month":case "actuals":case "history":case "type":
@@ -568,27 +663,36 @@ document.addEventListener("click",ev=>{
       if(expanded.has(f))expanded.delete(f);else expanded.add(f);
       $("productResult").innerHTML=productResult();break;
     }
-    case "inventory":editInventory(+v);break;
+    case "stockYear":stockYear=+v;stockSearch="";stockFilter="all";render();break;
+    case "stockTab":stockTab=v;stockFilter="all";stockSearch="";render();break;
+    case "stockFilter":stockTab="latest";stockFilter=v;stockSearch="";render();break;
+    case "repeat":repeatPromotion(+v);break;
+    case "sheet":sheetDialog();break;
+    case "forget":localStorage.removeItem(SOURCE_KEY);manage();toast("本机已解除绑定");break;
     case "sku":editSku(+v);break;
     case "goals":editGoals();break;
   }
 });
 document.addEventListener("input",ev=>{
   const el=ev.target;
+  if(el.id==="stockSearch"){stockSearch=el.value;$("stockResult").innerHTML=stockResult(stockReport());}
   if(el.id==="search"){search=el.value;$("eventResult").innerHTML=filteredEvents(year===2025?data.previous:data.events);}
   if(el.id==="skuSearch"){skuSearch=el.value;$("productResult").innerHTML=productResult();}
 });
 document.addEventListener("change",async ev=>{
   const el=ev.target;
+  if(el.id==="stockFilter"){stockFilter=el.value;render();}
   if(el.id==="stage"){stage=el.value;render();}
   if(el.id==="month"){month=+el.value;render();}
   if(el.id==="sort"){sort=el.value;render();}
   if(el.id==="behind"){onlyBehind=el.checked;render();}
   if(el.id==="importFile"&&el.files[0]) {
     try{
-      const imported=normalizeState(JSON.parse(await el.files[0].text()));
+      const raw=normalizeState(JSON.parse(await el.files[0].text()));
+      const legacy=raw.source.kind!=="sheets";
+      const imported=legacy?withGoals(state,raw):raw;
       const preview=summarize(imported);
-      if(confirm(`恢复这份备份？2026 年已录 ${preview.now.count} 场、${num(preview.now.qty)} 件、${money(preview.now.income)}，将替换当前浏览器数据。`))commit(imported,"备份已恢复");
+      if(confirm(legacy?"旧版备份仅恢复目标，活动与库存保持当前数据。确认恢复？":`恢复这份备份？2026 年已录 ${preview.now.count} 场、${num(preview.now.qty)} 件、${money(preview.now.income)}，将替换当前浏览器数据。`))commit(imported,"备份已恢复");
     }catch{ $("formError").textContent="无法读取备份，请选择有效的 GMA JSON 文件"; }
     el.value="";
   }
