@@ -56,6 +56,32 @@ if(snapshot.asOf==="2026-12-15"){
   assert.equal(stock.latest.filter(t=>t.status==="stale").reduce((a,t)=>a+t.end,0),11439);
   assert.equal(read('data.previous.every(e=>e.startDate.startsWith("2025-"))'),true);
 }
+if(snapshot.asOf==="2026-12-16"){
+  assert.deepEqual([data.now.count,data.plans.length,data.now.qty,data.now.income,data.now.firstPayment,data.now.actualRev],
+    [10,2,20948,1471807.88,359144.24,1112663.64]);
+  const group=id=>data.events.find(e=>e.group===id);
+  assert.equal(group("G09").type,"VIEW");
+  assert.equal(group("G13").rows[0].promoPrice,49.95);
+  assert.equal(group("G14").lines.find(r=>r.sku==="T511-ST-WT-CA-326").qty,1200);
+  assert.equal(group("G15").qty,1503);
+  assert.equal(group("G15").lines.length,4);
+  assert.equal(group("G16"),undefined);
+  assert.equal(group("G17").qty,3028);
+  for(const e of data.done){
+    const rate=e.month===1?.05:.02;
+    assert.equal(e.rows[0].assumedReturnsRatio,rate);
+    assert.equal(e.firstPayment,Math.round(e.income*(1-rate)*25)/100);
+    assert.equal(e.actualRev,Math.round((e.income-e.firstPayment)*100)/100);
+    assert.equal(e.qty,e.rows[0].totalQty);
+  }
+  assert(data.plans.every(e=>e.income===null&&e.actualRev===null&&e.firstPayment===null));
+  const stock=read("inventoryReport(data.events,SNAPSHOT.asOf)");
+  const adjustment=stock.latest.find(t=>t.r.sku==="E310-ST-BK-US-326-AZB");
+  assert.deepEqual([adjustment.end,adjustment.status],[-2,"review"]);
+  assert.deepEqual([stock.skuQty,stock.qty,stock.positiveSkus],[14591,4674,14]);
+  assert(stock.ready.every(t=>t.end>0));
+  assert.throws(()=>read('sheetState({...SNAPSHOT,details:SNAPSHOT.details.map((r,i)=>i===1?r.map((c,j)=>j===13?"-1":c):r)})'));
+}
 const split=read(`(()=>{
   const event=(date,ends)=>({stage:"actual",endDate:date,lines:ends.map((end,i)=>({
     sku:"A",warehouse:String(i),beginInventory:10,endInventory:end,qty:10-end

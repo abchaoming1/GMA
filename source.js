@@ -5,11 +5,11 @@ const showHeaders=[...commonHeaders,"总销量","总销售额","实际收入","�
 const stages={"已结束":"actual","已定":"confirmed","暂定":"tentative","进行中":"running","计划中":"tentative","未开始":"confirmed"};
 function sheetState({details,shows,asOf}){
   function check(ok,msg){if(!ok)throw Error(msg)}
-  function number(cell,whole=false){
+  function number(cell,whole=false,signed=false){
     if(!present(cell))return null;
     const str=String(cell).trim().replace(/[$,]/g,"");
     const n=str.endsWith("%") ? Number(str.slice(0,-1))/100 : Number(str);
-    check(str && Number.isFinite(n)&&(!whole||Number.isSafeInteger(n)&&n>=0),"原表数值无效，请核对 "+cell);
+    check(str && Number.isFinite(n)&&(!whole||Number.isSafeInteger(n)&&(signed||n>=0)),"原表数值无效，请核对 "+cell);
     return n;
   }
   function date(v,y){
@@ -50,7 +50,8 @@ function sheetState({details,shows,asOf}){
       s["rows"+year].push({
         id:key+":"+i,year,month,type:g[2],groupId:g[3],sheetGroup:true,isGroupStart:i===0,startDate,endDate,stage,status,
         sku,model:r[7],warehouse,price:number(r[9]),promoPrice,priceText:r[9],beginInventory:number(r[11],true),
-        endInventory:number(r[12],true),qty,grossRev,totalIncome:grossRev,
+        endInventory:number(r[12],true,true),qty,grossRev,totalIncome:grossRev,
+        rebateRate:year===2026?.25:null,assumedReturnsRatio:year===2026?number(g[13]):null,
         totalQty:number(g[8],true),groupTotalIncome:number(g[9]),originalFirstPayment:number(g[12]),
         originalSecondPayment:number(g[15]),originalActualRev:number(g[10]),originalReturnsRatio:number(g[13]),
         originalReturnsAmount:number(g[14],true)

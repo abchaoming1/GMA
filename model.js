@@ -171,9 +171,10 @@ function warnings(e) {
     if(present(e.rows[0].totalQty)&&+e.rows[0].totalQty!==e.qty)out.push("场次销量与明细不符");
     if(present(e.income)&&present(e.estimate)&&Math.abs(e.income-e.estimate)>=1)out.push("场次总额与明细推算不一致");
     if(e.firstPayment==null) out.push("第一笔返点待确认");
-    if(e.actualRev==null) out.push("实际利润待补");
+    if(e.actualRev==null) out.push("实际收入待补");
     if(e.secondPayment==null) out.push("第二笔返点待确认");
     for(const r of e.rows) {
+      if(r.endInventory<0) out.push(r.sku+" 账面负库存 "+r.endInventory+" 件，待核对");
       if(present(r.beginInventory)&&present(r.endInventory)&& +r.beginInventory-Number(r.qty)!==+r.endInventory)
         out.push(r.sku+" 库存差 "+(+r.beginInventory-r.qty-r.endInventory)+" 件");
       if(present(r.totalIncome) && +r.promoPrice && cents(+r.qty*r.promoPrice)!==cents(r.totalIncome)) out.push(r.sku+" 单价与营收待核");
@@ -197,7 +198,7 @@ function inventoryReport(events,asOf){
     const planned=events.some(e=>["tentative","confirmed"].includes(e.stage)&&e.rows.some(r=>r.sku===sku));
     for(const t of last){
       t.days=Math.floor((Date.parse(asOf)-Date.parse(t.date))/86400000);
-      t.status=tied||t.delta!==0?"review":ongoing?"running":t.end===0?"clear":planned?"planned":t.days>90?"stale":"ready";
+      t.status=tied||t.delta!==0||t.end<0?"review":ongoing?"running":t.end===0?"clear":planned?"planned":t.days>90?"stale":"ready";
       latest.push(t);
     }
     // A same-day tie between different groups cannot safely be summed as warehouse splits.

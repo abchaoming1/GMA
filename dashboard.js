@@ -220,6 +220,7 @@ function filteredEvents(src){
     (e.group+" "+e.type+" "+e.rows.map(r=>r.sku+" "+r.model).join(" ")).toLowerCase().includes(search.trim().toLowerCase()));
   const t=totals(rows);
   return `<div class="strip"><span>共 <b>${rows.length}</b> 场</span><span>已录 <b>${t.count}</b> 场</span><span>销量 <b>${num(t.qty)}</b></span><span>营收 <b>${money(t.income)}</b></span>
+    ${year===2026&&t.count?`<span>GMA 首笔付款 <b>${money(t.firstPayment)}</b></span><span>实际收入 <b>${money(t.actualRev)}</b></span>`:""}
     ${rows.some(e=>warnings(e).length)?`<button class="flag" data-action="review">${icon('circle-alert',15)} ${rows.filter(e=>warnings(e).length).length} 场待核对</button>`:""}</div>
     ${eventTab==="list"?(rows.length?eventRows(rows):empty("当前筛选下没有活动")):timeline(rows)}`;
 }
@@ -323,9 +324,10 @@ function stockResult(report){
   if(stockTab==="sku"){
     const list=report.skuBalances.filter(t=>t.lines.some(l=>match(l.e,l.r)));
     if(!list.length)return empty("没有匹配的 SKU");
-    const review=sum(list.filter(t=>t.review),"end"),missing=list.filter(t=>!present(t.end)).length;
+    const review=sum(list.filter(t=>t.review&&t.end>0),"end"),negative=sum(list.filter(t=>t.end<0),"end"),missing=list.filter(t=>!present(t.end)).length;
     const hint=`<div class="strip"><b>${list.filter(t=>t.end>0).length} 个 SKU 有余量 · ${num(sum(list,"end"))} 件</b>
       ${review?`<span class="flag">其中 ${num(review)} 件待核对</span>`:""}
+      ${negative?`<span class="flag">含账面负库存 ${num(negative)} 件，待核对</span>`:""}
       ${missing?`<span class="flag">另有 ${missing} 个 SKU 未计入</span>`:""}
       <span>按年内最近已结束场次合计各仓期末数，非实时可售库存。</span></div>`;
     return hint+table(["SKU","剩余库存量","最近场次","仓库 / 件数","状态"],list.map(t=>[
@@ -407,8 +409,9 @@ function showEvent(e){
   const labels=["SKU","型号 / 仓库","单价","期初","期末","QTY",old?"2025 Total Income":"Total Income","First Payment","Second Payment","Actual Rev","返点率","退货假设"];
   const fields=r=>[esc(r.sku),esc([r.model,r.warehouse].filter(Boolean).join(" / ")),money(r.promoPrice),num(r.beginInventory??r.inventory),num(r.endInventory),num(r.qty),money(r.income),...paymentFields.map(k=>money(r[k])),pct(r.rebateRate),pct(r.assumedReturnsRatio)];
   if(old) labels.push("原始报价","原始 Rev","退货率","退货量（活动）");
-  const body=`<div class="strip">${badge(e.stage)} ${esc(e.models.join(" / "))} · ${e.rows.length} SKU</div>
-    ${sold?`<div class="details">${[["销量",num(e.qty)],["营收",money(e.income)],["首笔返点",money(e.firstPayment)],["第二笔返点",money(e.secondPayment)],["实际利润",money(e.actualRev)]].map(([l,v])=>`<span>${l}<b>${v==="—"?"待提供":v}</b></span>`).join("")}</div>`:""}
+  const body=`<div class="strip">${badge(e.stage)} ${esc(e.models.join(" / "))} · ${e.rows.length} SKU
+      ${sold&&!old?`<span>达成率 ${pct(ratio(e.qty,completeSum(e.rows,"beginInventory")),2)}</span>`:""}</div>
+    ${sold?`<div class="details">${[["销量",num(e.qty)],["营收",money(e.income)],[old?"首笔返点":"GMA 首笔付款",money(e.firstPayment)],["第二笔返点",money(e.secondPayment)],[old?"实际利润":"实际收入",money(e.actualRev)]].map(([l,v])=>`<span>${l}<b>${v==="—"?"待提供":v}</b></span>`).join("")}</div>`:""}
     ${checks.length?`<p class="notice">${esc(checks.join(" · "))}</p>`:""}
     ${table(labels,e.lines.map(r=>[...fields(r),...(old?[esc(r.priceText),money(r.grossRev),pct(r.originalReturnsRatio),num(r.originalReturnsAmount)]:[])]))}
     <p class="footnote">${esc(e.rows[0].settlementNote|| (old?"2025 年按活动总额计入，SKU 按原始 Rev 占比分摊。":sold?"SKU 营收与结算金额按明细销售额或单价 × 销量占比分摊，以场次汇总为准。":"计划活动未计入销售实绩。"))}</p>`;
@@ -436,11 +439,11 @@ function editEvent(e,selectedMonth,draft){
   const seed=e?.rows || [draft||{}];
   const oldFields=grouped?`<h3>${y} 活动汇总 · ${esc(e?.group)}</h3><div class="formgrid">
     ${input("确认营收 Total Income","groupTotalIncome",e?.income,"min=0")}
-    ${paymentFields.map(k=>input(({firstPayment:"第一笔返点",secondPayment:"第二笔返点",actualRev:"实际利润"})[k],k,e?.[k],"step=any")).join("")}
-    ${input("实际退货率 %","returns",present(e?.rows[0].originalReturnsRatio)?e.rows[0].originalReturnsRatio*100:"","min=0 max=100 step=any")}
+    ${paymentFields.map(k=>input(({firstPayment:"第一笔返点",secondPayment:"第二笔返点",actualRev:old?"实际利润":"实际收入"})[k],k,e?.[k],"step=any")).join("")}
+    ${input(old?"实际退货率 %":"默认退货率 %","returns",present(e?.rows[0].originalReturnsRatio)?e.rows[0].originalReturnsRatio*100:"","min=0 max=100 step=any")}
     ${input("退货量","amount",e?.rows[0].originalReturnsAmount,"min=0 step=1")}</div>`:"";
   const oldLine=(r,id)=>`<fieldset data-line="${id}"><div class="lineTop"><b>${esc(r.sku||"新增 SKU")}</b>${titleBtn("remove","移除此 SKU","trash-2")}</div><div class="formgrid">
-    ${[["SKU","sku",'type="text" required'],["型号","model",'type="text"'],["仓库","warehouse",'type="text"'],["活动单价","promoPrice"],["期初库存","beginInventory","min=0 step=1"],["期末库存","endInventory","min=0 step=1"],["销量","qty","min=0 step=1"],["SKU 原始销售额","totalIncome","min=0"]].map(([l,k,opt])=>input(l,"l"+id+"_"+k,r[k],opt)).join("")}
+    ${[["SKU","sku",'type="text" required'],["型号","model",'type="text"'],["仓库","warehouse",'type="text"'],["活动单价","promoPrice"],["期初库存","beginInventory","min=0 step=1"],["期末库存","endInventory","step=1"],["销量","qty","min=0 step=1"],["SKU 原始销售额","totalIncome","min=0"]].map(([l,k,opt])=>input(l,"l"+id+"_"+k,r[k],opt)).join("")}
     <button class="btn calc" type="button" data-action="calc">按单价计算</button></div></fieldset>`;
   const editor=grouped?oldLine:lineEditor;
   const content=`<div class="formgrid">
@@ -486,6 +489,7 @@ function editEvent(e,selectedMonth,draft){
         row.isGroupStart=i===0;
         row.settlementNote=fd.get("notes");
         row.originalReturnsRatio=present(fd.get("returns"))?+fd.get("returns")/100:null;
+        if(!old){row.rebateRate=.25;row.assumedReturnsRatio=row.originalReturnsRatio;}
         row.originalReturnsAmount=readN(fd,"amount");
       }else{
         row.netRev=row.actualRev;
@@ -597,7 +601,7 @@ async function excel(){
   sheet("活动汇总",["年份","月份","节目","开始","结束","状态","产品","销量","Total Income",...finance,"待核对","备注","组号","待确认估算"],acts.map(e=>[e.year,e.month,e.type,e.startDate,e.endDate,statusNames[e.stage],e.models.join(" / "),e.stage==="actual"?e.qty:null,e.stage==="actual"?e.income:null,...paymentFields.map(k=>e[k]),warnings(e).join(" / "),e.rows[0].settlementNote,e.group,e.stage==="actual"&&e.income==null?e.estimate:null]));
   for(const y of [2025,2026]){
     sheet(y+" Data",["年份","月份","节目","开始","结束","状态","SKU","Model","Promo Price","期初库存","期末库存","QTY",y===2025?"2025 Total Income":"Total Income",...finance,"返点率","退货假设率","退货率","活动退货量（首行）","原始报价","原始 Rev","备注","付款状态","报告时区","数据截至","测试单件数","组号","仓库"],
-      acts.filter(e=>e.year===y).flatMap(e=>e.lines.map((r,i)=>[y,e.month,e.type,e.startDate,e.endDate,statusNames[e.stage],r.sku,r.model,r.promoPrice,r.beginInventory??r.inventory,r.endInventory,actual(r)?r.qty:null,r.income,...paymentFields.map(k=>actual(r)?r[k]:null),r.rebateRate,r.assumedReturnsRatio,r.originalReturnsRatio,i?null:r.originalReturnsAmount,r.priceText,r.grossRev,r.settlementNote,r.paymentStatus,r.reportTimezone,r.dataAsOf,r.testOrders,e.group,r.warehouse])));
+      acts.filter(e=>e.year===y).flatMap(e=>e.lines.map((r,i)=>[y,e.month,e.type,e.startDate,e.endDate,statusNames[e.stage],r.sku,r.model,r.promoPrice,r.beginInventory??r.inventory,r.endInventory,actual(r)?r.qty:null,r.income,...paymentFields.map(k=>actual(r)?r[k]:null),r.rebateRate,r.assumedReturnsRatio,y===2025?r.originalReturnsRatio:null,i?null:r.originalReturnsAmount,r.priceText,r.grossRev,r.settlementNote,r.paymentStatus,r.reportTimezone,r.dataAsOf,r.testOrders,e.group,r.warehouse])));
   }
   let total=0;
   sheet("SKU 排名",["系列","SKU","型号","最新单价","2025 销量","2025 Total Income","销量","销量目标","销量完成率","累计销量占比","营收","营收目标","营收完成率","营收缺口"],data.skus.map(r=>[r.family,r.sku,r.model,r.price,r.qty25,r.baseline,r.qty,r.q,ratio(r.qty,r.q),ratio(total+=r.qty,data.now.qty),r.pending&&!r.income?null:r.income,r.goal,r.pending?null:ratio(r.income,r.goal),r.pending?null:Math.max(0,dollars(r.goal-r.income))]));
